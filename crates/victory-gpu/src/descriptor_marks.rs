@@ -10,9 +10,10 @@
 //! slots in [`MARKS`], and [`crate::descriptor::sync_heaps`] takes the marked
 //! slots in place of the changed pages, comparing and making only those.
 //!
-//! The marks are **approximate**: the six stores and our own descriptor calls
-//! are told, but the title may also copy a record with `memcpy`/`memmove` or a
-//! loop of its own, which no patch here sees. So the switch is off by default,
+//! The marks are **approximate**: the six stores, our own descriptor calls
+//! and the title's imported `memcpy`/`memmove` are told, but a copy the
+//! compiler inlined, another copy API, `memset`, or a loop of the title's own
+//! is not. So the switch is off by default,
 //! and while it is on a safety net asks the write watch for one page slice of
 //! the heap at an asking (every [`every`] frames) and compares those pages
 //! whole, as before; a view record found there that no mark told of is made
@@ -21,8 +22,14 @@
 //! [`every`] frames — but it cannot stay stale for good. With the switch off nothing is patched, adopted or counted, and
 //! `sync_heaps` takes the page route exactly as before.
 //!
-//! Our own writes are marked too ([`mark`], from `descriptor::mirror`), so
-//! the fallback does not report them as missed.
+//! Our own writes are marked too ([`mark`], from `descriptor::mirror`), and
+//! the title's `memcpy`/`memmove` destinations ([`mark_copied`], from
+//! `victory-hle`'s `copymarks`; whole 32-byte records whose first word is a
+//! view's only), so the fallback does not report them as missed.
+//!
+//! The fallback's slice turns with the **rendered** frame (`queue::presents_so_far`),
+//! not the title's origin tokens, and each written range it takes from the
+//! watch is compared as that range, not as the 64 KiB page around it.
 
 use std::sync::atomic::{
     AtomicPtr, AtomicU8, AtomicU64, AtomicUsize,
@@ -82,6 +89,8 @@ struct Adopted {
     count: usize,
     slots: &'static [AtomicU8],
     chunks: &'static [AtomicU8],
+    /// Slots whose mark was laid by a title `memcpy`/`memmove` ([`mark_copied`]).
+    copies: &'static [AtomicU8],
 }
 
 static ADOPTED: std::sync::RwLock<Option<Adopted>> = std::sync::RwLock::new(None);
@@ -98,6 +107,11 @@ pub(crate) fn adopt(start: u64, count: u32) -> bool {
     if !on() || IMAGE[3].load(Relaxed) == 0 || IMAGE[2].load(Relaxed) != IMAGE[3].load(Relaxed) || (count as usize) < ADOPT_AT_LEAST {
         return false;
     }
+    adopt_now(start, count)
+}
+
+/// [`adopt`] without the switches, for the test below.
+fn adopt_now(start: u64, count: u32) -> bool {
     let mut adopted = ADOPTED.write().unwrap_or_else(|e| e.into_inner());
     if adopted.is_some() {
         tracing::info!(start = format_args!("{start:#x}"), count, "slot marks: another placed view heap, looked at by its pages as before");
@@ -109,12 +123,14 @@ pub(crate) fn adopt(start: u64, count: u32) -> bool {
     // goes; a few MB at most.)
     let slots = leak(count);
     let chunks = leak(count.div_ceil(CHUNK));
+    let copies = leak(count);
+    COPIES_PTR.store(copies.as_ptr().cast_mut(), Release);
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
-    *adopted = Some(Adopted { start, count, slots, chunks });
+    *adopted = Some(Adopted { start, count, slots, chunks, copies });
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -166,6 +182,47 @@ fn mark_slot(slot: usize) {
     }
 }
 
+/// The map of the slots a title copy marked ([`mark_copied`]).
+static COPIES_PTR: AtomicPtr<AtomicU8> = AtomicPtr::new(std::ptr::null_mut());
+
+/// A title `memcpy`/`memmove` wrote `len` bytes at `dst` (after the copy):
+/// marks each **whole** 32-byte record inside the marked heap whose first
+/// word is a view's. Calls that miss the heap, or copy part of a record,
+/// mark nothing.
+pub fn mark_copied(dst: u64, len: usize) {
+    let marks_len = MARKS.len.load(Acquire);
+    if marks_len == 0 || len < 32 {
+        return;
+    }
+    let start = MARKS.start.load(Relaxed);
+    let end = start.saturating_add(marks_len);
+    let lo = dst.max(start);
+    let hi = dst.saturating_add(len as u64).min(end);
+    if hi.saturating_sub(lo) < 32 {
+        return;
+    }
+    let first = ((lo - start).div_ceil(32)) as usize;
+    let last = ((hi - start) / 32) as usize;
+    let copies = COPIES_PTR.load(Relaxed);
+    if first >= last || copies.is_null() {
+        return;
+    }
+    COPIES[0].fetch_add(1, Relaxed);
+    let mut marked = 0;
+    for slot in first..last {
+        let at = start + slot as u64 * 32;
+        // SAFETY: the copy just wrote [lo, hi), and this record lies whole in it.
+        if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
+            // The copy's bit first: a taking that sees the slot sees it too.
+            // SAFETY: the copies map is leaked, `count` bytes.
+            unsafe { (*copies.add(slot)).store(1, Release) };
+            mark_slot(slot);
+            marked += 1;
+        }
+    }
+    COPIES[1].fetch_add(marked, Relaxed);
+}
+
 /// Whether slot `index`'s mark is set (told, not yet taken).
 #[allow(dead_code)]
 fn marked(a: &Adopted, index: u32) -> bool {
@@ -193,6 +250,9 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
             }
             let index = (first + i) as u32;
             n += 1;
+            if a.copies.get(index as usize).is_some_and(|c| c.swap(0, AcqRel) != 0) {
+                TAKEN_COPY.fetch_add(1, Relaxed);
+            }
             match runs.last_mut() {
                 Some((at, len)) if *at + *len == index => *len += 1,
                 _ => runs.push((index, 1)),
@@ -205,16 +265,16 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     Some(runs)
 }
 
-/// Gaps of at most this many slots between marked runs are read with them: a
-/// read of a few kilobytes costs about what one of a record does, and the
-/// compare with the records last seen leaves the slots between as they are.
-const COALESCE_SLOTS: u64 = 64;
+/// Slots between two parts are never read with them: an unwritten slot must
+/// not read as changed because its neighbour was. (Adjacent parts still
+/// merge; only a real gap keeps them apart.)
+const COALESCE_SLOTS: u64 = 0;
 
 /// The parts of the heap `sync_heaps` looks at, `(from, to)` in bytes, in
 /// order and apart from one another (parts that read the same slots at once
 /// would race on the records last seen): the slot runs `runs` (`(first,
-/// count)`, in order) with gaps of up to [`COALESCE_SLOTS`] closed, and the
-/// fallback's `pages` (each with `step` bytes per slot), whole. Slots past
+/// count)`, in order) and the fallback's written byte `ranges`, each only
+/// its own range; only adjacent parts merge ([`COALESCE_SLOTS`]). Slots past
 /// `mirrored_count` and bytes outside `[start, end)` are left out.
 pub(crate) fn plan_parts(
     start: u64,
@@ -222,23 +282,24 @@ pub(crate) fn plan_parts(
     step: u64,
     mirrored_count: u32,
     runs: &[(u32, u32)],
-    pages: &[usize],
+    ranges: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
     let mirrored = u64::from(mirrored_count);
-    // (first slot, past the last slot, a fallback page)
-    let mut slots: Vec<(u64, u64, bool)> = Vec::with_capacity(runs.len() + pages.len());
+    // (first slot, past the last slot, a written range)
+    let mut slots: Vec<(u64, u64, bool)> = Vec::with_capacity(runs.len() + ranges.len());
     for &(first, n) in runs {
         let (first, last) = (u64::from(first), (u64::from(first) + u64::from(n)).min(mirrored));
         if first < last {
             slots.push((first, last, false));
         }
     }
-    for &page in pages {
-        let (from, to) = ((page as u64).max(start), (page as u64).saturating_add(crate::watch::PAGE as u64).min(end));
+    for &(from, to) in ranges {
+        let (from, to) = ((from as u64).max(start), (to as u64).min(end));
         if from >= to {
             continue;
         }
-        // The slots that begin in the page: one that straddles its end is the next page's.
+        // The slots that begin in the written range: one that straddles its
+        // start is left to the range that holds its first byte (as before).
         let (first, last) = ((from - start).div_ceil(step), ((to - start).div_ceil(step)).min(mirrored));
         if first < last {
             slots.push((first, last, true));
@@ -278,25 +339,28 @@ fn slices() -> usize {
     *N.get_or_init(|| std::env::var("VICTORY_SLOT_MARKS_SLICES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).max(1))
 }
 
-/// Frames between askings of the write watch for a fallback slice
-/// (`VICTORY_SLOT_MARKS_EVERY=<frames>`, 1 if not given: every frame). The
-/// whole heap comes round every [`slices`] × this frames.
+/// Rendered frames between askings of the write watch for a fallback slice
+/// (`VICTORY_SLOT_MARKS_EVERY=<frames>`, 1 if not given: every rendered
+/// frame). The whole heap comes round every [`slices`] × this frames.
 fn every() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("VICTORY_SLOT_MARKS_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1u64).max(1))
 }
 
-/// The frame whose fallback slice was last asked for (one asking a frame,
-/// however many rounds of the heaps' records the frame has).
+/// The rendered frame whose fallback slice was last asked for (one asking a
+/// frame, however many rounds of the heaps' records the frame has).
 static LAST_SLICE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The slice index of the last asking.
+static USED_SLICE: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// The fallback's pages to look at whole this frame: one page slice of
-/// `[start, end)`, asked of the write watch; no pages if another round of
-/// this frame already asked. The whole heap comes round every [`slices`] ×
-/// [`every`] frames.
-pub(crate) fn fallback_pages(written: &crate::watch::Tracked, start: u64, end: u64, frame: u64) -> Vec<usize> {
-    let frame = frame.max(1);
-    if frame % every() != 0 || LAST_SLICE_FRAME.swap(frame, Relaxed) == frame {
+/// The fallback's written byte ranges to compare this rendered frame: one
+/// page slice of `[start, end)`, asked of the write watch, each range only
+/// its own bytes (a 4 KiB part, as the watch reports it, not its 64 KiB
+/// page); no ranges if another round of this frame already asked. The whole
+/// heap comes round every [`slices`] × [`every`] rendered frames.
+pub(crate) fn fallback_ranges(written: &crate::watch::Tracked, start: u64, end: u64, rendered: u64) -> Vec<(usize, usize)> {
+    let rendered = rendered.max(1);
+    if rendered % every() != 0 || LAST_SLICE_FRAME.swap(rendered, Relaxed) == rendered {
         return Vec::new();
     }
     let page = crate::watch::PAGE as u64;
@@ -308,30 +372,34 @@ pub(crate) fn fallback_pages(written: &crate::watch::Tracked, start: u64, end: u
     }
     let used = total.min(slices());
     let per = total.div_ceil(used).max(1);
-    let index = ((frame / every()) as usize) % used;
+    let index = ((rendered / every()) as usize) % used;
+    USED_SLICE.store(index, Relaxed);
     let from_page = first_page + (index * per) as u64;
     let to_page = (from_page + per as u64).min(last_page);
     if index + 1 >= used {
         FULL.fetch_add(1, Relaxed);
     }
     let (from, to) = (((from_page * page).max(start)) as usize, ((to_page * page).min(end)) as usize);
-    let mut pages: Vec<usize> = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     if from < to {
         let began = std::time::Instant::now();
         for (a, b) in written.take(from, to) {
-            let mut p = (a & !(crate::watch::PAGE - 1)).max(start as usize);
-            let stop = b.min(end as usize);
-            while p < stop {
-                pages.push(p);
-                p += crate::watch::PAGE;
+            let (a, b) = (a.max(from), b.min(to));
+            if a < b {
+                ranges.push((a, b));
             }
         }
         ASKED_NS.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     }
-    pages.sort_unstable();
-    pages.dedup();
-    CHECKED[0].fetch_add(pages.len() as u64, Relaxed);
-    pages
+    ranges.sort_unstable();
+    ranges.dedup();
+    CHECKED[0].fetch_add(ranges.len() as u64, Relaxed);
+    ranges
+}
+
+/// The slice index the fallback last asked for (`usize::MAX`: none yet).
+pub(crate) fn slice_used() -> usize {
+    USED_SLICE.load(Relaxed)
 }
 
 /// The fallback found a changed record at `index` that no mark told of: a
@@ -349,10 +417,14 @@ pub(crate) fn compared(n: u64) {
 static MARKED_BY_US: AtomicU64 = AtomicU64::new(0);
 /// Since the last line: slots taken, takings, nanoseconds taking.
 static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Since the last line: taken slots whose mark was laid by a title copy.
+static TAKEN_COPY: AtomicU64 = AtomicU64::new(0);
+/// Since the last line: title copies into the heap, records they marked.
+static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Since the last line: slots compared of the marked heap.
 static COMPARED: AtomicU64 = AtomicU64::new(0);
-/// Since the last line: fallback pages looked at whole, view records no mark
-/// told of, other records changed (not views).
+/// Since the last line: fallback written ranges compared, view records no
+/// mark told of, other records changed (not views).
 static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Since the last line: full passes over the heap completed.
 static FULL: AtomicU64 = AtomicU64::new(0);
@@ -367,12 +439,16 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let [taken, takings, ns] = [0, 1, 2].map(|i| TAKEN[i].swap(0, Relaxed));
+    let taken_copy = TAKEN_COPY.swap(0, Relaxed);
+    let [copy_calls, copy_marked] = [0, 1].map(|i| COPIES[i].swap(0, Relaxed));
     let ours = MARKED_BY_US.swap(0, Relaxed);
     let compared = COMPARED.swap(0, Relaxed);
     let [pages, missed_views, missed_other] = [0, 1, 2].map(|i| CHECKED[i].swap(0, Relaxed));
     let asked_ns = ASKED_NS.swap(0, Relaxed);
     let full = FULL.swap(0, Relaxed);
     let slices = slices();
+    let slice = slice_used();
+    let slice = (slice != usize::MAX).then_some(slice);
     ALL[0].fetch_add(taken, Relaxed);
     ALL[1].fetch_add(compared, Relaxed);
     ALL[2].fetch_add(full, Relaxed);
@@ -389,16 +465,21 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::info!(
-        "slot marks (VICTORY_SLOT_MARKS=1, {slices} page slices) per frame: {:.0} slots marked by the title's {} stores and our calls \
-         ({:.0} by ours), {:.1} takings in {:.3} ms taking; {:.0} slots compared of the marked heap; fallback: {:.1} pages looked at \
-         whole, {:.2} view records no mark told of (made now), {:.0} other records changed, {:.2} ms asking the watch; {:.2} full passes \
-         over the heap a frame; since the start: {} slots marked, {} compared, {} full passes",
+        "slot marks (VICTORY_SLOT_MARKS=1, {slices} page slices) per frame: {:.0} slots marked by the title's {} stores, our calls \
+         and its copies ({:.0} by ours, {} of the taken from copies); {:.1} title copy calls into the heap, {:.0} records they marked; \
+         {:.1} takings in {:.3} ms taking; {:.0} slots compared of the marked heap; fallback (slice {:?}): {:.1} written ranges \
+         compared, {:.2} view records no mark told of (made now), {:.0} other records changed, {:.2} ms asking the watch; {:.2} full \
+         passes over the heap a frame; since the start: {} slots marked, {} compared, {} full passes",
         taken as f64 / frames,
         IMAGE[2].load(Relaxed),
         ours as f64 / frames,
+        taken_copy as f64 / frames,
+        copy_calls as f64 / frames,
+        copy_marked as f64 / frames,
         takings as f64 / frames,
         ns as f64 / 1e6 / frames,
         compared as f64 / frames,
+        slice,
         pages as f64 / frames,
         missed_views as f64 / frames,
         missed_other as f64 / frames,
@@ -428,26 +509,64 @@ mod tests {
         // Ten thousand slots: five of the watch's 64 KiB pages.
         let (start, end, step) = (0x10_0000u64, 0x10_0000 + 10_000 * 32, 32u64);
         let at = |slot: u64| (start + slot * step) as usize;
-        // Runs 5-6, 20, 300-301: the first two are 13 slots apart, joined; the third is far.
+        // Runs 5-6, 20, 300-301: each is its own part; an unwritten slot
+        // between them is not read.
         let runs = [(5, 2), (20, 1), (300, 2)];
         let parts = plan_parts(start, end, step, 10_000, &runs, &[]);
-        assert_eq!(parts, [(at(5), at(21)), (at(300), at(302))]);
+        assert_eq!(parts, [(at(5), at(7)), (at(20), at(21)), (at(300), at(302))]);
         // A run past the mirrored count is cut, a run wholly past is gone.
         let parts = plan_parts(start, end, step, 302, &[(300, 5), (400, 1)], &[]);
         assert_eq!(parts, [(at(300), at(302))]);
-        // A fallback page (64 KiB = 2,048 slots, from slot 6,144) holds the
-        // runs inside it, trims nothing, and is one part.
+        // A written 64 KiB page (2,048 slots, from slot 6,144) holds the runs
+        // inside it, and is one part.
         let page = start as usize + 3 * crate::watch::PAGE;
-        let parts = plan_parts(start, end, step, 10_000, &[(6145, 2), (6200, 10)], &[page]);
+        let parts = plan_parts(start, end, step, 10_000, &[(6145, 2), (6200, 10)], &[(page, page + crate::watch::PAGE)]);
         assert_eq!(parts, [(page, page + crate::watch::PAGE)]);
+        // A written range of one slot compares that slot only: its neighbours
+        // on the page are not made parts.
+        let parts = plan_parts(start, end, step, 10_000, &[], &[(at(100), at(101))]);
+        assert_eq!(parts, [(at(100), at(101))]);
         // Disjoint, ascending, in any case.
-        let parts = plan_parts(start, end, step, 10_000, &[(0, 3), (2000, 100), (9000, 50)], &[at(128), at(4096)]);
+        let ranges = [(at(128), at(128) + crate::watch::PAGE), (at(4096), at(4096) + crate::watch::PAGE)];
+        let parts = plan_parts(start, end, step, 10_000, &[(0, 3), (2000, 100), (9000, 50)], &ranges);
         assert!(parts.windows(2).all(|w| w[0].1 <= w[1].0), "{parts:?}");
         assert!(parts.iter().all(|&(from, to)| from >= at(0) && to <= end as usize && from < to));
-        // A page past the heap's end is cut to it.
-        let parts = plan_parts(start, end, step, 10_000, &[], &[end as usize - 64]);
+        // A range past the heap's end is cut to it.
+        let parts = plan_parts(start, end, step, 10_000, &[], &[(end as usize - 64, end as usize)]);
         assert_eq!(parts, [(at(9998), at(10_000))]);
-        assert!(plan_parts(start, end, step, 0, &runs, &[at(0)]).is_empty());
+        assert!(plan_parts(start, end, step, 0, &runs, &[(at(0), at(0) + 64)]).is_empty());
+    }
+
+    /// A title copy marks only whole view records in the heap, and the taken
+    /// marks say they came from copies. (The maps are statics: one test.)
+    #[test]
+    fn copies_mark_only_whole_view_records() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: fresh memory of our own; the maps outlive it (leaked).
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!mem.is_null());
+            let start = mem as u64 + 0x1000;
+            assert!(adopt_now(start, 1000));
+            let put = |slot: usize, view: bool| {
+                let at = mem.add(0x1000 + slot * 32);
+                std::ptr::write_bytes(at, 0x5a, 32);
+                if view {
+                    (at as *mut u32).write_unaligned(crate::descriptor::VIEW_TAG);
+                }
+            };
+            for slot in 40..=44 {
+                put(slot, slot != 44);
+            }
+            mark_copied(start + 40 * 32, 32); // one whole view record
+            mark_copied(start + 41 * 32, 24); // part of a record: nothing
+            mark_copied(start + 42 * 32, 40); // 42 whole, 43 part
+            mark_copied(start + 44 * 32 + 8, 32); // no record boundary: nothing
+            mark_copied(start + 44 * 32, 32); // whole, but not a view
+            assert_eq!(take(start).unwrap(), [(40, 1), (42, 1)]);
+            assert_eq!(TAKEN_COPY.load(Relaxed), 2);
+            let_go(start);
+        }
     }
 
     #[test]

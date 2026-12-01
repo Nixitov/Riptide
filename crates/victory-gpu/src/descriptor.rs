@@ -574,6 +574,9 @@ pub(crate) fn sync_heaps() {
     let mut short = 0u64;
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
+    // The fallback's slice turns once per rendered frame; `frame` above is
+    // the title's origin tokens, which it advances many times a frame.
+    let rendered = crate::queue::presents_so_far();
     let (pages_a_job, records_a_job) = sync_jobs();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
@@ -618,8 +621,8 @@ pub(crate) fn sync_heaps() {
         };
         let mut parts: Vec<(usize, usize)> = Vec::new();
         if let Some(runs) = &told {
-            let pages = crate::descriptor_marks::fallback_pages(written, start, end, frame);
-            parts = crate::descriptor_marks::plan_parts(start, end, step, mirrored_count, runs, &pages);
+            let ranges = crate::descriptor_marks::fallback_ranges(written, start, end, rendered);
+            parts = crate::descriptor_marks::plan_parts(start, end, step, mirrored_count, runs, &ranges);
         } else {
             for (range_from, range_end) in written.take(start as usize, end as usize) {
                 let mut page = range_from & !(crate::watch::PAGE - 1);
@@ -1334,7 +1337,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say

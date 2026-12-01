@@ -300,13 +300,17 @@ pub fn run(
             println!("  missing      {}!{}", m.dll, m.symbol);
         }
     };
+    // The title's memcpy/memmove go through ours while the descriptor marks
+    // are on, so records copied into its view heap are told too
+    // (`victory-hle`'s `copymarks`); bound as before otherwise.
+    let copied = victory_hle::modules::copymarks::Interpose { inner: &with_dlls };
     for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
+        show(name, dll.bind_imports(&copied, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
-    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &copied };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
