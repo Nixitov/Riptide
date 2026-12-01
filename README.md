@@ -13,6 +13,12 @@ A fork of [foxhound](https://github.com/readmet3xt-lab/foxhound) — itself buil
 Riptide is not a new emulator. It is the layer, plus a set of measured choices, a
 few ports from sibling forks, and launchers that make a build reproducible.
 
+> **This page describes the stable base.** **[PROGRESS.md](PROGRESS.md)** is the live scoreboard —
+> current numbers, what we adopted, and every idea we tried and rejected with the number that
+> rejected it — and it follows the experimental line (1440p internal, ray tracing on). The
+> append-only record is [docs/riptide-journal.md](docs/riptide-journal.md); if a change is not
+> merged, the measurement is still there.
+
 ## Status
 
 - **Base:** foxhound `v0.8` (`4349ab56`), with Riptide's measured switch set.

@@ -1,131 +1,159 @@
-# Riptide — what we can improve, ranked by measured size
+﻿# Riptide — what we can improve, ranked by measured size
 
-Every number here is from a real session on this machine, not an estimate. Where
-an item is an estimate it says so. Update it as items are proven or killed.
+Every number here is from a real session on this machine, not an estimate. Where an
+item is an estimate it says so. Update it as items are proven or killed.
 
-## The frame, measured
+Base: foxhound **v0.8.2** (`7281175`) plus our wave64 folding, memory fault caps and
+BC7 32-slot decode. Target: GTA VI Xbox 1.0.2.1 on an **RTX 5070 12 GB**, 1080p
+output, **1440p internal**, the title's own ray tracing on.
 
-The card is not the limit at high draws. Each frame line joined to that second's
-card-clock line (264 samples, compile frames excluded):
+## The frame, measured (Series X, 1440p internal, `VICTORY_TEXTURE_NO_WAIT=1`)
 
-| draws | frame | card busy | card idle while WE prepare |
-|---|---|---|---|
-| 2–4k | 34.2 ms | 54 % | 13.2 ms |
-| 4–6k | 36.3 ms | 67 % | 10.2 ms |
-| 6–8k | 75.5 ms | 47 % | 11.7 ms |
-| 8–10k | 87.7 ms | 46 % | 19.8 ms |
-| 10–12k | 133.8 ms | 37 % | 23.0 ms |
+| draws/frame | fps | frame | preparing | card |
+|---|---|---|---|---|
+| 3k+ | 18.6 | 54 ms | ~30 ms | mostly idle |
+| 6k+ | 13.2 | 76 ms | 58 ms + 21 ms copy-back | ~9 % busy |
+| 9k+ | 9.8 | 102 ms | 60–80 ms | 30–45 ms |
 
-So the frame is CPU-bound and the GPU sits idle waiting for us. The ceiling, if
-the CPU side were free, is the card's own work: **~40 ms at 8k+ draws = 20–25 fps
-against 12–14 today.**
+The card is almost never the wall. The frame is CPU-bound on our side, and while
+moving it is also **streaming-bound**: the title waits on textures even when the
+card is idle.
 
-### Where the submitting thread's time goes (median per frame)
+### Where the submitting thread's time goes (6k draws, median)
 
-The line `preparing per frame, the submitting thread: …` (host.rs, 1 Hz) splits
-it. Shares at 9k+ draws, total ~61 ms of submission work:
+| item | ms |
+|---|---|
+| asking the write watch | 19–21 |
+| lists' steps (refreshes) | 22–26 |
+| copies in the card's memory | 12–20 |
+| copying back | 21 |
+| heaps' records | 5–9 |
+| planning steps on the card | 6–8 |
 
-| item | ms | share |
+## Proven and adopted
+
+| change | effect | note |
 |---|---|---|
-| the lists' steps: refreshes (data moved) | 18.0 | 29 % |
-| the lists' steps: the range/flush machinery around them | ~20 | 33 % |
-| copies in the card's memory (CPU side → card) | 6.9 | 11 % |
-| planning steps done on the card | 5.8 | 9 % |
-| copies and fills (title's own CPU copies) | 3.4 | 6 % |
-| asking the write watch | 3.8 | 6 % |
-| waiting for flights | 3.2 | 5 % |
+| BC7 32-slot dictionary decode | 2,101,646 of 2,866,176 streamed blocks were decoded wrong before | after trustno1 `f9de61c5`; tables byte-identical to the reference |
+| wave64 folding (2 console lanes per host lane) | five shadow-mask programs run instead of being dropped | `VICTORY_WAVE_FOLDED=1` |
+| fault budget + builder read-ahead switches | 1,395 → 103 holes/frame | `VICTORY_MEMORY_FAULTS`, `VICTORY_MEMORY_READY_MB` |
+| `VICTORY_TEXTURE_NO_WAIT=1` | median **5.3 → 10.4 fps**, peaks 14–15 while moving | the single biggest moving-fps win so far |
 
-**84–86 % of the refresh ranges copy nothing**, at every draw count: 8,112 of
-9,186 ranges at 4.4k draws, 7,316 of 8,700 at 6–9k. That is the single largest
-fact in this document. The cost is not the bytes; it is deciding, ~9,000 times a
-frame, that there are no bytes.
+## The queue
 
-## Ranked opportunities
+Each item states how it will be accepted. A change is not "done" until its counter
+or its measurement says so.
 
-Each entry: what, evidence, expected gain, risk, how to prove it.
+### 1. Lamp / light-atlas — **fixed** by folding the cluster program (2026-12-01)
 
-### 1. The refresh list: fewer, coarser steps — 10–25 ms at 9k+ (est.)
-- **What:** ~20,000 refresh steps a frame (about 4,500 copies), 84 % of them
-  no-ops. The per-step cost is the walk, the dedup, the flush grouping and the
-  thread hand-off — not the page check.
-- **Evidence:** the 1 Hz split above; `refreshes 9.0 in 38 flushes of 9186, 8112
-  of them known to copy nothing, 8496 on several threads`.
-- **Gain:** if the no-op fraction were decided per copy instead of per step, the
-  29 % + 33 % buckets shrink together.
-- **Risk:** medium. This is the hottest path in the layer and has burned the
-  project before (over-broad intervals removed the device; per-dword sends blew
-  up geometry). Coalescing ranges that are *already known unchanged* is the safe
-  half.
-- **Prove:** byte-equality replay of one heavy frame (same bytes copied, same
-  order irrelevant) plus `refreshes … in N flushes` at matched draws.
+Interior lamps read too bright and some areas too dark. The forms tool answered the
+question offline: with `VICTORY_WAVE_FOLDED=1`, the two light-atlas programs and both
+shadow-mask programs are already exact, and the **only approximate program in the set was
+`CS_ClusterLightsWorldSpace`** — folding was attempted, refused at one instruction (a lane
+mask read as data), and the program fell back to `local-waves (APPROXIMATE)`.
 
-### 2. In place: the card reads the title's own heap — 8–12 ms (est.)
-- **What:** `VICTORY_PORT_CONSTANTS=1` places the title's 174 MB graphics-heap
-  span in a D3D12 heap opened on its own pages. Then `gpu_writes`, `writing`,
-  `copy_back` and `update` all return immediately: no refresh, no snapshot, no
-  compare, no fill.
-- **Evidence:** port.rs:1–51 (the whole design), shadow.rs:3424/3474/3592/4118,
-  and the doc's own accounting: today that span costs **17 MB a frame in ~600
-  pieces** plus **~6,000 constant-buffer fills a frame** that wait for flights.
-- **Gain:** removes 17 MB of the refresh volume, the fills' waits, the card
-  copies for that span, and the compares.
-- **Risk:** medium, visible. The stated assumption is that our CPU-side reads of
-  that memory see what the title's CPU wrote, not what a submission still in the
-  air wrote — in place nothing waits for flights. Symptom: a constant or a skinned
-  pose reading one frame stale after a fast turn.
-- **Prove:** one same-route run: `copies … ms … MB` must fall by ~17 MB, the
-  `refreshes` figure must fall, fps at matched draws must rise, and nothing may
-  look stale. Zero code: profile `inplace`.
+`VICTORY_FOLD_APPROXIMATE=1` gives the folded program the options it lacked (no early-outs,
+no skips, lane-mask branches wave-wide) and only after the plain fold refuses. Offline it
+flips exactly that one program; across all 5,580 shaders nothing else changes and none is
+dropped. **Confirmed in game: the lights look better.**
 
-### 3. Copies into the card's memory: the send path — ~3 ms
-- **What:** the send buffer is a `D3D12_HEAP_TYPE_UPLOAD` mapping
-  (write-combined) — `send.rs:138-160` → host.rs:9250-9287. The code's own note
-  says a write-back buffer moves the same bytes ~2× faster.
-- **Evidence:** send.rs:126-136 (3 ms for 73–93 MB via upload vs 8–9 ms via BAR
-  says the opposite direction is worse, but the write-back middle ground is
-  untried); the pair list does 8-byte stores into WC memory, the worst pattern.
-- **Gain:** ~3 ms on this bucket, plus the pairs become cached stores.
-- **Risk:** low. It is the same bytes into a different memory type; the card
-  reads it over PCIe while idle.
-- **Prove:** the send line's ms for the same MB.
+The program is ~2× ALU and runs every frame; watch the indoor frame. Escape hatch:
+`VICTORY_WAVE_FOLDED_SKIP=CS_ClusterLightsWorldSpace`, no rebuild.
+Branch `parity/fold-approx` (`5b85664`); switch default off until the indoor cost is
+measured across more scenes.
 
-### 4. Planning steps done on the card — 5.8 ms
-- Not yet investigated. It is 9 % of submission work and grows with draws.
-  Needs the same treatment: read the code that fills it, then decide.
+### 2. Descriptor-slot marks (implemented, measured, no gain — closed)
 
-### 5. Texture upload duplicates — 1–5 ms
-- Several descriptor slots can share one host texture and each re-stages and
-  re-uploads it in the same pass (`draw.rs:3656`). Invisible to every counter.
-- The 43.7 GB itself is fine (~56 MB/s, ~56 MB of a 96 MiB/frame budget).
-- **Prove:** per-resource upload counter, or `VICTORY_CARD_ACCOUNTING=1` first.
+The layer compared ~600,000 descriptor slots a frame. The six title stores are now
+marked, the `memcpy`/`memmove` destinations are hooked through the import binder, the
+fallback compares written ranges only, and slices turn on rendered frames.
 
-### 6. Copies and fills (the title's own CPU copies) — 3.4 ms
-- Cannot be removed; a title copy whose destination would be in place is refused
-  and falls back to CPU (host/place.rs:205), so item 2 can *add* work here.
-  Watch this bucket when testing in-place.
+It works — and it does not move the frame:
+
+| | before | after |
+|---|---|---|
+| full heap passes/frame | 1.00 | 0.13 |
+| view records missed | 446 | 1.57 |
+| slots compared | 57,678 | 11,279 |
+| card busy | 98 % | 9 % |
+| median fps | 10.4 (`stream`) | 10.8 (noise) |
+
+`asking the write watch` stays at 19–20 ms: the marks replace the slot comparison, not
+that call. Branch `parity/descriptor-marks`, switch off by default. Closed with the
+numbers on issue #3.
+
+### 2b. The write watch and the refresh flushes (open — the real CPU line)
+
+The split at 6k draws: `asking the write watch` 19–20 ms, and **~5,200 of ~6,700 refresh
+flushes are already "known to copy nothing"** and still flushed. That waste is counted by
+the log, not estimated.
+
+**Task:** attribute asks-per-frame and parts-scanned, then skip no-op flushes and fuse the
+watch asks where the same parts are asked for twice, keeping 4 KiB part precision.
+
+**Accept:** `asking the write watch` falls on the split line at the same draw count, no
+picture change, and a written argument for why a skipped flush provably copied nothing.
+
+### 3. 16 MiB sections of title pages (open)
+
+Mapping holds measured 43.2 → 8.9 ms on a sibling fork.
+
+**Accept:** mapping-thread time down, no change in picture, and write-watch
+coverage proven over a session.
+
+### 4. Staging-ring proof (open)
+
+A texture's single CPU staging buffer can be overwritten by submission N+1 before
+N's `CopyTextureRegion` runs; one 64 KiB page is exactly 128×128 texels, which is
+the size of the square shadow artifacts.
+
+**Accept:** a counter that fires when a detile meets an earlier copy of the same
+texture still on the card. If it never fires in a moving session, this is not the
+cause and the item closes.
+
+### 5. Double window for host copies (built, unproven)
+
+A second side per title buffer, queued into the visible one ahead of the
+submission. Implemented behind `VICTORY_DOUBLE_WINDOW=1`. In the only parity run
+so far it never engaged (0 copies given a second side), so it is neither credited
+nor disproven.
+
+**Accept:** engagement count non-zero in a session with visible stretching, and the
+stretching disappears.
+
+### 6. Tearing — reproduce first (watch)
+
+The cap/body stretch appears in some heavy streaming sessions and not in others.
+Two host-copy race counters have read **0.0**, so the next step is a reliable
+reproduction: area, activity, fps when it happens.
+
+**Accept:** a repeatable repro before any more code.
+
+### 7. Static-only DXR (advanced, later)
+
+Build the title's prebuilt static BVH into a DXR BLAS once at load, never refit,
+leave skinned geometry on the software walk. Estimated 8–12 ms; the only credible
+hardware-ray path on 12 GB that nobody has built yet.
+
+**Accept:** device survives a 20-minute session, and the frame line shows the
+software walk replaced for static geometry only.
 
 ## Rejected — do not research again
 
-- **Lazy upload ("upload only what is read").** Already the design:
-  `Step::Refresh` per bound view, per-page `if taken == 0 || write > taken`
-  (shadow.rs:4305). The only unimplemented piece is the CPU→card send shipping
-  all of `Card::dirty`, worth single-digit MB.
-- **GPU-only copyback (maren's `VICTORY_GPU_ONLY_COPYBACK`).** Needs a CPU-read
-  hook this model does not have; ceiling is the copy-back, 4–5 ms of a 70 ms
-  frame (6–9 %). A redesign for one fps.
-- **Writing 3.9 GB/s as a memcpy problem.** The "copies 24.6 ms / 96.6 MB"
-  quotient mixes a serial step loop with a parallel refresh span and excludes
-  the refresh bytes from its own numerator. Do not tune memcpy off that number.
-- **Texture volume (43.7 GB/13 min).** Legitimate streaming at ~56 MB/s.
-- **Over-broad intervals (sizeless root views, whole-heap bindless sweeps).**
-  Where an order of magnitude lives, and exactly what removed the device before.
-  Revisit only after items 1–2, with a replay harness.
+- Reflection tile fill from VIctory-NVIDIA #4347: inert when the BVH builder runs
+  (`on()` is false, and upstream skips `CS_RayMiss` entirely).
+- Read-ahead 64 MiB: worse (6.7 vs 13.2 fps, more late pages).
+- Cross-refresh settle: its counter read 0.0 across a full run.
+- Static-sampler canonical order: already in this tree (`pipeline/samplers.rs`).
+- The 65,535-group dispatch cut: never fires in any log.
+- DexNom `921d8d3` quad/sparse port: 0.9 fps on our tree, reverted.
+- maren native DXR: removes the device at frame 4 on this card.
+- Ported constants in place, single-sided WC_BAR, mimalloc: measured worse.
 
 ## How we work now
 
-- One launcher, one Steam option: `play-riptide.ps1`, profile chosen by
-  `%LOCALAPPDATA%\victory\riptide\profile.txt` (desktop `Riptide profile.cmd`).
-- The user plays; the machine runs one experiment at a time, one variable.
-- Nothing is pushed to the fork before the user tests it.
-- A result is only accepted with: matched draws, compile frames (`being made > 0`)
-  excluded, interleaved where possible, and a visible-symptom check.
+1. One variable per build, behind a switch, default off until proven.
+2. A counter in the log must prove the mechanism fires before a fix is credited.
+3. The maintainer plays it; nothing merges on a benchmark alone.
+4. Absolute numbers from other machines do not transfer — only deltas.
+5. Every result is appended to `docs/riptide-journal.md`.
