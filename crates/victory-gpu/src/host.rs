@@ -464,6 +464,7 @@ fn sweep() {
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
+    crate::shadow::card_copies_trim();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
 }
@@ -11294,10 +11295,13 @@ impl Meter {
             );
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
+                let [let_go, let_go_bytes, remade, held_back] = crate::shadow::card_copy_stats();
+                let total = crate::shadow::card_copies_most();
                 tracing::info!(
                     "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); their total budget (VICTORY_CARD_COPIES_MB) \
+                     {} MB {}: {} copies let go ({} MB), {} made again, {} held back",
                     card[7],
                     card[8] >> 20,
                     card[9] >> 20,
@@ -11307,7 +11311,13 @@ impl Meter {
                     per_frame(3),
                     per_frame(4) / 1e6,
                     per_frame(5),
-                    per_frame(6) / 1e3
+                    per_frame(6) / 1e3,
+                    total >> 20,
+                    if total == 0 { "off" } else { "on" },
+                    let_go,
+                    let_go_bytes >> 20,
+                    remade,
+                    held_back
                 );
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
