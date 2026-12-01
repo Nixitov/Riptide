@@ -670,3 +670,42 @@ static, which is why it saw 0-1 reuses; constants cannot be cached at all.
 Next: a per-frame **word cache for placed views**, keyed by (record hash, host texture, base,
 grown, first_shown), storing the 32 bytes and copying them into the fresh slots. Its hit rate
 decides whether the table path is cacheable or needs restructuring.
+
+## 2026-12-02 - reading the field, and one thing we already do
+
+### ReVIctory (ReTerryDavis), the AMD RDNA4 fork
+
+Read for method, not for switches. Its RT does not use DXR: the title never calls an RT API, so it
+translates all 52 builder and 59/64 trace programs and **emulates the node test in DXIL** (slab
+tests plus a sorting network, bit-exact against a Rust reference). Reported 25-30 fps driving,
+~15 fps RT, on a 9950X3D / RX 9070 XT 16 GB, 1440p render to 2160p output - single machine, self
+reported, **UNVERIFIED**. Under RT it holds 13.6 GB on a 12.5 GB budget, which is why it does not
+transfer to 12 GB.
+
+Its CPU mechanism is the part that matters, and it turned out to be **already ours**:
+VICTORY_THIN=1 has been on in our build all along. Our last frame: `46,862 calls translated in
+203.7 ms (all threads), 224 lists, 364 pieces`. So the deferred-list-translation idea is not a gap
+between us and them; the gaps are residency discipline and a hardware RT path.
+
+Also worth recording: our layer already has a shader-side heap indexing path for title shaders that
+compute their descriptor index (`draw.rs` `heap_buffers`, `HostHeap::strides_gpu`, and the SM
+6.6 probe in `examples/lut3d_probe.rs`). That is the precedent road 1 needs.
+
+### The arithmetic to plan against
+
+6,800 draws x 8.2 us = 55.8 ms of CPU a frame. At 12 fps (83 ms) with the card 84 % busy, the GPU
+holds about 70 ms. **Two walls of nearly equal height.** Descriptor collapse alone lands on the GPU
+wall (~14 fps); RT alone leaves the CPU wall. 25 fps needs both under 40 ms. This is now the filter
+for every proposal in `docs/riptide-hard-roads.md`.
+
+### Interning is dead before it starts
+
+9,167 tables a frame for ~5,800 draws. More than one table per draw, almost nothing repeats - so
+deduplicating tables cannot help. Only *not building* them can. Recorded so nobody proposes a table
+cache a third time.
+
+### Continuity
+
+Upstream `Marvisak/VIctory` and `DexNom/VIctory` returned HTTP 451 under a DMCA notice on
+2026-12-01 (`github/dmca` 2026-12-01-take-two-6.md). Our parent `readmet3xt-lab/foxhound` is
+unaffected so far. Complete bundles of every Riptide branch are kept locally by the maintainer.

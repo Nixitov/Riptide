@@ -10,6 +10,15 @@ tried and rejected — with numbers, so nobody repeats the work.
 
 ## Latest
 
+- **2026-12-02** — read the field's best RT layer (`ReTerryDavis/ReVIctory`, RDNA4, 30 fps target)
+  line by line. Its headline CPU mechanism — deferred list translation — **is already on in our
+  build** (46,862 calls a frame, eight threads), so we are not behind there. Its RT is an emulated
+  node test in ALU, 15 fps on a 16 GB card that uses 13.6 GB of a 12.5 GB budget; not reachable at
+  12 GB. What is worth taking is the *method*: residency watermarks, bounded staging, and a real
+  cluster-granularity RT path. Written up in [docs/riptide-hard-roads.md](docs/riptide-hard-roads.md).
+- **2026-12-02** — `docs/riptide-hard-roads.md` published: the hard roads ranked by payoff against
+  our own arithmetic (two walls, ~56 ms CPU and ~70 ms GPU), each with a first prototype and the
+  reason nobody is doing it.
 - **2026-12-02** — the submission path, measured and split. 81 % of per-draw time is descriptor
   tables; per draw that is 13.9 µs, of which **view resolution is 8.2 µs** and `readable` only 0.6.
   A census of the misses: **placed views 71 %**, constants 20 %, textures 5 %, buffers 3.6 %.
@@ -64,11 +73,20 @@ directly — a mechanism WDDM does not expose.
 ## Open work
 
 - **Submission path** — 81 % of per-draw time is descriptor tables, of which view resolution is
-  8.2 µs. Cross-list caching fails; the next question is a bindless or pre-pass design.
+  8.2 µs. Cross-list caching fails (0–1 reuses) and interning is dead too: 9,167 tables for ~5,800
+  draws, so almost nothing repeats. Only *not building the table* helps — see
+  [docs/riptide-hard-roads.md](docs/riptide-hard-roads.md) #1.
+- **Ray tracing** — the cost is AS build/refit, not traversal. The one road that moves the GPU wall:
+  cluster granularity (CLAS/PTLAS), OMM, SER. [hard-roads #2](docs/riptide-hard-roads.md).
 - **Tearing** — a contributor's negative narrowed it: the stretch correlates with
   `shaders touched pages that had no copy`, not with VRAM or host copies.
 - **Staging ring proof** — counter being added (contributor PR #18) to decide if the race exists.
-- **Static-only DXR** — one BLAS at load, no refit; the only hardware-ray path nobody has built.
+
+## What we already have
+
+Worth knowing before proposing it: deferred list translation (`VICTORY_THIN=1`, 46,862 calls a frame
+across eight threads) and shader-side heap indexing (`ResourceDescriptorHeap`, SM 6.6) are both in
+this tree and in use. The CPU side is not where we are behind.
 
 ## How we work
 
