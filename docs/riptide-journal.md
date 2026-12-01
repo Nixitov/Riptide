@@ -745,3 +745,101 @@ xmem's paging, unmeasured, and now legally radioactive: do not vendor it.
 
 Our parent `readmet3xt-lab/foxhound` is still up. Complete bundles of every Riptide branch are kept
 locally (`VIctory-research\backups`).
+
+## 2026-12-02 - write-through placed views: no-go as a performance fix
+
+Assessed lobomfz/VIctory-xmem `914276d6` + `dbd059f8` (copies land in the twins placed over the
+same memory; per-subresource write tracking) against our tree, read-only.
+
+What it would cost: ~2.5-3 weeks. Two reasons it does not pay:
+
+1. **The 71 % are not the twins.** `placed_twins` only returns views under a *destination of a
+   copy* - xmem's own log counts 128 such copies in a session. Our 41,154 placed records are the
+   world's ~3,000 placed textures, which no bake copies into. Write-through changes nothing for them.
+2. **It does not touch the cost.** `placed_words_into` still calls `texture_at` (global mutex) +
+   `want_level` (per-resource mutex) + `host_copy` per record. That is the 8.2 us, and the
+   write-through design leaves it exactly where it is.
+
+It is still a real *correctness* fix (baked decorations that never reach the twin), and it is recorded
+as such, behind its own switch, outside the 85 ms argument. The hard part if anyone does it: our
+`Staging` tracks a whole-buffer `dirty` flag and knows nothing about levels, so `dbd059f8`
+requires adding per-level change tracking to the hottest path *before* the copy work can be trusted -
+and on this tree the twin is tiled, so "make it whole first" fights the subsystem that got our texture
+footprint down.
+
+### The lead that came out of it
+
+`texture_at` takes **one global `std::sync::Mutex<BTreeMap<..>>`** (`resource.rs:3608`, locked at
+3732) for every placed lookup: 41,154 times a frame, replayed across eight `VICTORY_THIN` threads.
+`want_level` then takes each resource's own `made` mutex. That is a serialization point on the
+hottest path and the most likely home of the 8.2 us, given `readable` is only 0.6.
+
+Being built now: instrumentation (acquisitions, contentions, time held) plus a sharded map behind
+`VICTORY_PLACED_SHARDS` (default 0 = today). Falsifiable: if contentions are near zero, the lock is
+not the cost and the shard is not credited.
+
+## 2026-12-02 - inside the 8.2 us: make, not the cache hit
+
+Split run (`victory-viewsplit`, diag, 1440p RT, 5,659 draws, 9,202 table misses, 58,582 records):
+
+```
+draws a frame: 5659 in 121.1 ms (prep 118.3, tables 100.7: slot 0.53,
+  views 11.37: resolve 0.67, hit 1.60, make 4.10, rest 5.00; words 1.30, hash 0.50, other 4.10)
+table misses a frame: 9202 tables, 58582 records: constants 11857, buffers 2217,
+  textures 2934 (static 2414), placed 41359, other 215;
+  of the records, 29458 found their view already made by this list, 16713 made it
+```
+
+Read per event, not per draw: 29,458 hits at 1.60 us a draw is **0.28 us a hit**; 16,713 makes at
+4.10 is **1.32 us a make**. So the cost is not the hit rate (64 % hit), it is **the make** - 36 % of
+the record volume but three quarters of the per-record cost.
+
+`resolve` is 0.67 us, so the `VIEWS` read lock is not the problem on this path. `rest` (5.00) is
+inflated by the census forcing a `View` clone for every record, so it is not read as a real cost;
+the three named parts are.
+
+This agrees with the lock lead from the write-through assessment: `make` is where `texture_at`
+(the one global placed map), `want_level` (each resource's `made` mutex) and the driver's
+`CreateShaderResourceView` all run. A make that costs 1.3 us is a driver call with two locks in
+front of it.
+
+Also worth noting for the record: baseline `views` is 8.2 us and this build reads 11.4 with the
+timers on - the split inflates the bucket by about 40 %, as its builder warned. Shares are what is
+read from it, not absolutes.
+
+Next: the shard build (`VICTORY_PLACED_SHARDS`) and the constants-once memo. If sharding moves
+`make`, the lock was the cost; if it does not, the driver call is, and the answer is a global
+(texture, desc) -> descriptor cache rather than more per-list work.
+
+## 2026-12-02 - constants-once: the counter fires, the frame does not move
+
+Ported ProjectLeonida/mandy's per-list, content-keyed constant memo (PR #2850) behind
+`VICTORY_CONSTANTS_ONCE=1`. A/B on the same binary, same save, standing.
+
+```
+const1: draws a frame: 5686 in 100.9 ms (prep 98.5, tables 83.6: views 8.72, words 1.39)
+       constants: 16523 fills, 13392 skipped
+const1: draws a frame: 5729 in 102.2 ms (prep 99.6, tables 84.8)  constants: 16802 fills, 13602 skipped
+const1: draws a frame: 5756 in 107.0 ms (prep 104.3, tables 88.9) constants: 16969 fills, 13750 skipped
+const0: draws a frame: 5958 in 103.6 ms (prep 100.7, tables 84.0: views 8.08, words 1.88)
+const0: draws a frame: 5960 in 108.6 ms (prep 105.8, tables 89.1)  words 1.80
+const0: draws a frame: 5832 in 101.3 ms (prep 98.8, tables 83.3)   words 1.75
+```
+
+**81 % of fills collapse** (13,392 of 16,523) - more than mandy's 71 %. That is ~3.4 MB a frame of
+256-byte copies and 13k scratch slices not taken. And the frame does not move: 100.9-107.0 ms with
+the memo against 101.3-108.6 without, 	ables and prep overlapping, words maybe 0.2 us a draw
+lower - under the noise.
+
+Which is what mandy's own number predicted: -0.39 ms on their frame. Ours is 100 ms; a 0.4 % change
+is not measurable in a standing run.
+
+Verdict: mechanism verified, **not adopted as a performance change**. Branch kept, switch off. The
+constant fills were never the wall - the census agreed (11,857 of 58,582 records) and the split
+agreed (the cost is make, not the fill).
+
+Process note: both A/B runs needed the maintainer to focus the window and press Enter - the
+automation's focus step failed twice ("no visible window"), and its key presses went nowhere. A run
+that a human had to start is still a valid measurement, but the harness must not report it as
+unattended. To fix: wait for the window to exist before pressing, and press again on a timeout
+instead of giving up.

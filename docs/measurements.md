@@ -46,6 +46,52 @@ For the median frame, and for the worst frame that is not a compile hitch:
 - A picture claim needs a screenshot at the same spot and the same time of day, or it
   is an impression. Both are allowed; say which one you are giving.
 
+## The harness
+
+`tools/measure.ps1` applies this contract: it drops compile hitches and frames below
+`-MinDraws` (menu/loading), keeps the median and p10, the preparing split, the room line and
+the card clock, and compares two logs into one table. Every log needs its own label, separated
+by `|` for `-Compare`.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\measure.ps1 -Compare "A.log,B.log" -Label "baseline|slot marks" -MinDraws 500
+```
+
+Example output (two contributor logs; the numbers are illustrative, not a result of the
+change under test):
+
+```text
+  metric                    A             B       delta  verdict
+  -----------------------------------------------------------------
+  median fps             19.8          20.7    +4.5 % *  noise
+  p10 fps                17.5          16.6    -5.3 % *  noise
+  frame ms               50.6          48.3    -4.5 % *  noise
+  preparing ms           29.7          31.0    +4.2 % *  noise
+  card busy %              58            24     -58.6 %
+  room free MB             47            38     -19.1 %
+  card copy MB           2206          2254    +2.2 % *  noise
+  draws/frame            8359          8471    +1.3 % *  noise
+  * under 15 %: noise until the run is repeated
+```
+
+`-MinDraws 0` keeps a menu-only run and should be labelled as such; without it a run with
+fewer than five usable frames is refused rather than quoted. A delta under 15 % is printed
+as noise.
+
+### Two ways a run lies, learned the hard way
+
+**An unfocused window is not a measurement.** A run whose window lost focus reports a pinned
+number (30.0 fps in the menu, 14.0 fps in the world) and a frame time three to five times the
+layer's own work. The harness cannot see the focus state, so check it: if `fps` and `draws/frame`
+are both suspiciously round, the number is a compositor throttle. The layer's own line —
+`draws a frame: N in T ms (prep ...)` — keeps reporting real work while the window is in the
+background, which is why a switch is judged on `prep`/`tables` when only that line is trustworthy.
+
+**Entering the world is a long tail, not a scene.** Loading and the first streaming pass produce
+minutes of 300–500 ms frames that look like gameplay frames (they carry thousands of draws). Use
+`-WarmupSeconds <n>` to drop the first *n* seconds of accepted frames; it is off by default so
+older comparisons stay reproducible. State in the label whether warm-up was applied.
+
 ## Reading a proof counter
 
 A fix is not credited because the bug stopped; it is credited because the counter
