@@ -709,3 +709,39 @@ cache a third time.
 Upstream `Marvisak/VIctory` and `DexNom/VIctory` returned HTTP 451 under a DMCA notice on
 2026-12-01 (`github/dmca` 2026-12-01-take-two-6.md). Our parent `readmet3xt-lab/foxhound` is
 unaffected so far. Complete bundles of every Riptide branch are kept locally by the maintainer.
+
+## 2026-12-02 - what the siblings did in the last day, and the one we are taking
+
+Cutoff: merged or authored after 2026-12-01 12:00 UTC.
+
+- **mandy** (ProjectLeonida), PR #2850 / `357c7102`: **`LEONIDA_CONSTANTS_ONCE`** - a per-list,
+  content-keyed memo for constant-buffer fills. They measured 11,578 fills a frame (5.8 MB), only
+  3,327 (28.8 %) the first of their bytes in that list; the memo makes later fills point at the first
+  fill's slot, 71 % of fills collapse, submitting thread -1.2 ms, frame -0.39 ms. **This is exactly
+  the slice our own cross-list table cache refused** ("a constant names this list's scratch address,
+  so it can never be shared") - true across lists, false *inside* one. Our census counts **11,676
+  constant records a frame**, the same order as their 11,578 fills. Porting it now behind
+  `VICTORY_CONSTANTS_ONCE=1`.
+- **mandy** `955e7d9c`: indirect batches stay open past heap-read-only programs, now default -
+  928 clamp passes a frame to 175-186, frame median -2.11 ms. A bind-collapse mechanism, not views.
+- **mandy** `51fbf718`: the 47 MB write-combined part of a 147 MB copy taken four times a frame is
+  no longer copied back: card -0.99 ms, submitting thread -0.99 ms. Not our rejected copy budget -
+  it removes a copy-back, not the copy.
+- **xmem** `914276d6` + `dbd059f8`: copies into a title texture also land in the textures of
+  views placed over it (format twins), and each list records which subresources a copy wrote so later
+  uploads stop clobbering them. No numbers, off by default - but it attacks the **71 % placed views**
+  at the source rather than caching its output. Being assessed.
+- **mandy's architecture**, for the record: they copy the console's descriptor records verbatim and
+  diff them (400k 32-byte slots scanned, 40k mirrored, AVX2 at 326 us a frame). Our rebuild is
+  ~56 ms for 6.8k draws. The gap is structural, which is the argument for road 1 in
+  `docs/riptide-hard-roads.md`, not for more tuning of ours.
+
+## 2026-12-02 - the DMCA has now taken three, not two
+
+`trustno1-coder/VIctory-NVIDIA` returned HTTP 451 at 2026-12-01T18:46:46Z, a few minutes before
+`Marvisak/VIctory` and `DexNom/VIctory`. Its `docs/memory-separation.md` and `copy-bridges.md`
+describe `OpenExistingHeapFromAddress1` placement of title pages - the nearest Windows analogue to
+xmem's paging, unmeasured, and now legally radioactive: do not vendor it.
+
+Our parent `readmet3xt-lab/foxhound` is still up. Complete bundles of every Riptide branch are kept
+locally (`VIctory-research\backups`).

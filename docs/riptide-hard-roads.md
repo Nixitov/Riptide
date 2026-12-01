@@ -138,6 +138,16 @@ medium-high; a wrong barrier is corruption, not a crash.
   redesign the renderer.
 - **Work graphs** — the title's command stream does not need them.
 
+## Being ported now
+
+- **`VICTORY_CONSTANTS_ONCE`** — a per-list, content-keyed memo for constant-buffer fills, from
+  `ProjectLeonida/mandy` PR #2850. Their numbers: 71 % of 11,578 fills a frame collapse, frame
+  −0.39 ms. Ours counts 11,676 constant records a frame. Small, safe, and it is the one slice our own
+  cross-list cache explicitly gave up on.
+- **Write-through placed views** (assessment) — from `lobomfz/VIctory-xmem`: copies land in the twin
+  textures placed over the same memory, with per-subresource write tracking. This is the only idea
+  aimed at the 71 % of table records that are placed views.
+
 ## Order
 
 Descriptor collapse first, because it is two weeks, it is measurable, and it is a prerequisite for
@@ -154,13 +164,15 @@ says is hurting more.
 | `ReTerryDavis/ReVIctory` | RDNA4 fork, 30 fps target | emulated BVH node test, ALU | 25–30 fps capped, ~15 fps RT, 16 GB, 9950X3D (**UNVERIFIED**) | 13.6 GB in use on a 12.5 GB budget; not reproducible on 12 GB |
 | `lobomfz/VIctory-xmem` | Linux/RADV | — | ~44 fps at 1080p RT off (**UNVERIFIED**) | needs a driver patch; no WDDM analogue |
 | `ProjectLeonida/mandy` | multi-runtime continuation | — | 16–18 fps at 1440p, 4060 Ti 16 GB (**UNVERIFIED**) | closest to us, still CPU-wall bound |
+| `trustno1-coder/VIctory-NVIDIA` | Windows fork with in-place heap placement | DXR off by default | — | **blocked by DMCA 2026-12-01** |
 
 The honest reading: we are not behind on the CPU side (deferred translation is already on), we are
 behind on the GPU side, and the GPU side is now addressable because the API changed under us.
 
 ## Continuity
 
-Upstream `Marvisak/VIctory` and `DexNom/VIctory` were blocked under a DMCA notice on 2026-12-01
-(`github/dmca`, `2026-12-01-take-two-6.md`). Our fork's parent, `readmet3xt-lab/foxhound`, is
-unaffected so far. Complete git bundles of every Riptide branch are kept locally by the maintainer;
-nothing here is derived from game files, and there is no circumvention code in this tree.
+Upstream `Marvisak/VIctory`, `DexNom/VIctory` and `trustno1-coder/VIctory-NVIDIA` were blocked under a
+DMCA notice on 2026-12-01 (HTTP 451, `github/dmca`, `2026-12-01-take-two-6.md`). Our fork's parent,
+`readmet3xt-lab/foxhound`, is unaffected so far. Complete git bundles of every Riptide branch are kept
+locally by the maintainer; nothing here is derived from game files, and there is no circumvention code
+in this tree.
