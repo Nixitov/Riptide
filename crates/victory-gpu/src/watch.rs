@@ -102,12 +102,52 @@ pub(crate) fn parts_written_into(pages: &[(usize, u64)], out: &mut Vec<u16>) {
     out.extend(pages.iter().map(|&(page, taken)| j.parts_since(page, taken)));
 }
 
+/// Consecutive written 4 KiB parts within one 64 KiB page, in address order.
+///
+/// A copy takes the runs, not the parts: 16 parts written across a page are
+/// one range, not sixteen (upstream PR #2971). The parts are still 4 KiB
+/// precise: only parts that are both written and next to one another are
+/// joined.
+pub(crate) fn part_runs(parts: u16) -> impl Iterator<Item = (usize, usize)> {
+    // Widened so clearing a run that ends at bit 16 is an ordinary shift.
+    let mut remaining = u32::from(parts);
+    std::iter::from_fn(move || {
+        if remaining == 0 {
+            return None;
+        }
+        let first = remaining.trailing_zeros();
+        let shifted = remaining >> first;
+        let end = if shifted & 2 == 0 {
+            remaining &= remaining - 1;
+            first + 1
+        } else {
+            let end = first + shifted.trailing_ones();
+            remaining &= u32::MAX << end;
+            end
+        };
+        Some((first as usize, end as usize))
+    })
+}
+
 /// Numbers the askings; 0 is "never". Counted up with the journal held
 /// (shared will do: what notes an answer holds it alone).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Since the last frame line, in every build: kernel write-watch askings made
+/// ([`kernel_written`]), the 4 KiB parts of the ranges they walked, the parts
+/// they found written, and the microseconds they took. The first is what the
+/// frame costs in calls, the second what it costs in page tables walked, and
+/// the third what it costs in dirty pages reset. [`kernel_askings`] takes
+/// them.
+static ASKINGS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`ASKINGS`], taken.
+pub(crate) fn kernel_askings() -> [u64; 4] {
+    std::array::from_fn(|i| ASKINGS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// A title-memory range whose changed pages another subsystem needs to read.
@@ -416,7 +456,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
+        // (Every build: the asking's numbers for the frame line. One clock
+        // read per asking, against a kernel call.)
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -436,6 +477,14 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         if failed {
             return None;
+        }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let us = started.elapsed().as_micros() as u64;
+            ASKINGS[0].fetch_add(1, Relaxed);
+            ASKINGS[1].fetch_add(((last - first) * PARTS) as u64, Relaxed);
+            ASKINGS[2].fetch_add(count as u64, Relaxed);
+            ASKINGS[3].fetch_add(us, Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -459,13 +508,42 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
-/// Ranges of one submission closer than this are asked about together:
-/// walking the pages between them costs less than another kernel call (a
-/// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// Ranges of one submission closer than this are asked about together: one
+/// kernel call costs a few microseconds, and walking the pages between two
+/// ranges costs about a microsecond a megabyte. Run record-1's frames
+/// refreshed thousands of scattered copies, and the askings walked 2.7 GB of
+/// page tables a frame to find 63 MB written: the old 8 MiB join spent 4.0 ms
+/// a frame where 1 MiB spends 2.4 (the same copies refreshed: see
+/// [`refresh_sift`]).
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        if refresh_sift() {
+            (1 << 20) / PAGE
+        } else {
+            // `VICTORY_REFRESH_SIFT=0`: the join before this change.
+            (8 << 20) / PAGE
+        }
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// Whether a submission's refreshes are sifted, and its write-watch askings
+/// grouped for the pages that walked rather than for the calls
+/// (`VICTORY_REFRESH_SIFT=0`: as before this change — the 8 MiB join, the
+/// sift of the flush's spans as it was).
+///
+/// What changes: two ranges are asked about in one call only when fewer than
+/// 1 MiB lies between them. The kernel's answer for a page is the same
+/// either way (the pages written since the last asking, reset then), so every
+/// refreshed range gets the same pages and the same asking number; only the
+/// pages between two ranges, which no refresh reads, are walked and reset in
+/// one call or another. So the parts refreshed are the same with the switch
+/// on as off.
+pub(crate) fn refresh_sift() -> bool {
+    crate::toggled!("VICTORY_REFRESH_SIFT")
+}
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -495,6 +573,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     // The runs asked about: pieces close together, with the pages between
     // them, which the kernel's asking walks and resets too.
+    let gap = ahead_gap();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -502,7 +581,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -830,16 +909,20 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut ahead = journal().ahead.clone();
     merge_ahead(&mut ahead);
     // The ranges it asks about: those `ask_ahead` left, held until the
-    // answers are in the journal.
-    let alone: Vec<(usize, usize)> = ranges
-        .iter()
-        .filter(|&&(start, end)| start < end && !published(start, end))
-        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .filter(|&(first, last)| {
-            let pos = ahead.partition_point(|&(a, _)| a <= first);
-            !(pos > 0 && ahead[pos - 1].1 >= last)
-        })
-        .collect();
+    // answers are in the journal. Overlapping ones (a copy over another's
+    // memory) are one asking, not several: the kernel's answer for their
+    // pages is the same.
+    let alone: Vec<(usize, usize)> = merged(
+        ranges
+            .iter()
+            .filter(|&&(start, end)| start < end && !published(start, end))
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+            .filter(|&(first, last)| {
+                let pos = ahead.partition_point(|&(a, _)| a <= first);
+                !(pos > 0 && ahead[pos - 1].1 >= last)
+            })
+            .collect(),
+    );
     let _held = Askings::hold_or_all(merged(alone.clone()));
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
@@ -1141,12 +1224,8 @@ impl Tracked {
         let parts = if crate::toggled!("VICTORY_TAKE_PARTS") { parts_written(&new) } else { vec![WHOLE; new.len()] };
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         for (&(page, last), &parts) in new.iter().zip(&parts) {
-            let mut parts = if last == 0 { WHOLE } else { parts };
-            while parts != 0 {
-                let first = parts.trailing_zeros() as usize;
-                let past = first + (!(parts >> first)).trailing_zeros() as usize;
-                parts &= if past >= PARTS { 0 } else { u16::MAX << past };
-                let (start, end) = ((page * PAGE + first * KERNEL_PAGE).max(from), (page * PAGE + past.min(PARTS) * KERNEL_PAGE).min(to));
+            for (first, past) in part_runs(if last == 0 { WHOLE } else { parts }) {
+                let (start, end) = ((page * PAGE + first * KERNEL_PAGE).max(from), (page * PAGE + past * KERNEL_PAGE).min(to));
                 if start >= end {
                     continue;
                 }
@@ -3765,6 +3844,23 @@ pub(crate) mod test_books {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    #[test]
+    fn part_runs_cover_exactly_the_written_parts() {
+        for mask in 0..=u16::MAX {
+            let mut reconstructed = 0u16;
+            let mut previous_end = None;
+            for (first, end) in part_runs(mask) {
+                assert!(first < end && end <= PARTS);
+                assert!(previous_end.is_none_or(|previous| previous < first));
+                for part in first..end {
+                    reconstructed |= 1 << part;
+                }
+                previous_end = Some(end);
+            }
+            assert_eq!(reconstructed, mask);
+        }
+    }
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {

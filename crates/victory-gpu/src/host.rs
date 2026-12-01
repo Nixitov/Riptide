@@ -9409,6 +9409,27 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    // Attribution for the write watch and the refreshes: how many kernel
+    // askings a frame, what they walked and found, and what the sift left
+    // out. (The parts are 4 KiB; a range's parts are what the kernel walks.)
+    let [asks, walked, found, ask_us] = crate::watch::kernel_askings();
+    if asks > 0 {
+        tracing::info!(
+            "the write watch, a frame: {:.1} kernel askings over {:.0} 4 KiB parts walked ({:.1} MB) and {:.0} found written, {:.1} \
+             ms in all ({:.1} us an asking; VICTORY_REFRESH_SIFT {}); of {:.1} refreshes in {:.1} flushes, {:.0} were known to \
+             copy nothing and skipped",
+            asks as f64 / frames,
+            walked as f64 / frames,
+            walked as f64 * 4.0 / 1024.0 / frames,
+            found as f64 / frames,
+            ask_us as f64 / 1e3 / frames,
+            ask_us as f64 / asks as f64,
+            if crate::watch::refresh_sift() { "on" } else { "off" },
+            f[1],
+            f[0],
+            f[2],
+        );
+    }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
@@ -13271,6 +13292,22 @@ mod refresh_tests {
             asking[1] / (FRAMES - 2) as f64,
             best[1],
             landing / (FRAMES - 2) as f64,
+        );
+        let [asks, walked, found, us] = crate::watch::kernel_askings();
+        let frames = FRAMES as f64;
+        let flushes: [u64; 4] = std::array::from_fn(|i| super::FLUSHES[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+        println!(
+            "the write watch, a frame: {:.1} kernel askings over {:.0} 4 KiB parts ({:.1} MB walked), {:.0} found written, {:.1} ms; \
+             refreshes in {:.1} flushes of {:.1} spans, {:.1} sifted as nothing ({:.1} on threads)",
+            asks as f64 / frames,
+            walked as f64 / frames,
+            walked as f64 * 4096.0 / frames / 1e6,
+            found as f64 / frames,
+            us as f64 / 1e3 / frames,
+            flushes[0] as f64 / frames,
+            flushes[1] as f64 / frames,
+            flushes[2] as f64 / frames,
+            flushes[3] as f64 / frames,
         );
         #[cfg(feature = "diagnostics")]
         println!("per frame, as `crate::watch::asks`: {:?}", crate::watch::asks().map(|n| n / FRAMES as u64));
