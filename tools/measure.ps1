@@ -16,7 +16,11 @@ param(
     # Seconds of accepted frames to drop after the first one: entering the world
     # and the first streaming pass read as frames, and they are minutes of
     # 300 ms frames that no scene repeats. 0 keeps everything, as before.
-    [int]$WarmupSeconds = 0
+    [int]$WarmupSeconds = 0,
+    # Percent the two runs' draws a frame may differ by and still be called the
+    # same scene. Above it the comparison says so and refuses the fps verdict.
+    # 0 keeps the old behaviour (compare anything).
+    [int]$BandTolerance = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -379,6 +383,20 @@ function Show-Compare($a, $b) {
     Write-Host $ha
     Write-Host $hb
     Write-Host ''
+
+    # Same scene or not: the draw count is the only thing in the log that says
+    # so, and a comparison across two loads is not one change. Refuse to call it
+    # when the bands are apart, instead of letting a load difference wear the
+    # verdict's clothes.
+    if ($BandTolerance -gt 0 -and $a.MedianDraws -gt 0 -and $b.MedianDraws -gt 0) {
+        $band = [math]::Abs($b.MedianDraws - $a.MedianDraws) / [math]::Max($a.MedianDraws, $b.MedianDraws) * 100
+        if ($band -gt $BandTolerance) {
+            Write-Host ('  ! draws/frame differ by {0} % ({1} vs {2}, tolerance {3} %): not the same scene.' -f `
+                $band.ToString('0.0', $inv), (Format-N0 $a.MedianDraws), (Format-N0 $b.MedianDraws), $BandTolerance)
+            Write-Host '    The fps and frame-time deltas below are not this change. Re-run on the same spot.'
+            Write-Host ''
+        }
+    }
 
     $rows = @(
         [pscustomobject]@{ Name = 'median fps';   A = $a.MedianFps;    B = $b.MedianFps;    Fmt = 'n1'; Better = 'higher' },

@@ -55,7 +55,7 @@ directly — a mechanism WDDM does not expose.
 | memory fault budget + read-ahead switches | 1,395 → 103 holes a frame |
 | `VICTORY_TEXTURE_NO_WAIT=1` | median 5.3 → 10.4 fps while moving |
 | cluster-light program folded to the exact form | interior lamps fixed (user-confirmed) |
-| refresh sift (`VICTORY_REFRESH_SIFT`) | write-watch ask −35 % |
+| refresh sift (`VICTORY_REFRESH_SIFT`; the skip itself is off with `VICTORY_LIGHT_REFRESH=0`) | write-watch ask −35 % |
 
 ## Tried and rejected (with the numbers)
 

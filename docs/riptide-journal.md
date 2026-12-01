@@ -843,3 +843,100 @@ automation's focus step failed twice ("no visible window"), and its key presses 
 that a human had to start is still a valid measurement, but the harness must not report it as
 unattended. To fix: wait for the window to exist before pressing, and press again on a timeout
 instead of giving up.
+
+## 2026-12-02 - constants-once, second attempt: still not scene-matched
+
+Re-ran the A/B with the fixed focus script (same binary, same save, standing), because the first
+pair had an unfocused window and its fps half was never valid.
+
+```
+const0: draws a frame: 7222 in 141.6 ms (prep 138.5, tables 115.8: views 8.82, words 1.97)
+const0: draws a frame: 9352 in 165.3 ms (prep 161.6, tables 136.0: views 8.13, words 1.12)
+const0: draws a frame: 8943 in 149.2 ms (prep 145.6, tables 124.0: views 7.94, words 0.96)
+const1: draws a frame: 5505 in 116.4 ms (prep 113.3, tables 91.4: views 10.07, words 1.63)
+       constants: 16494 fills, 13316 skipped
+const1: draws a frame: 5530 in 113.1 ms (prep 110.3, tables 90.8: views 9.84, words 1.52)
+       constants: 16516 fills, 13316 skipped
+const1: draws a frame: 5684 in 128.5 ms (prep 125.2, tables 106.0: views 10.18, words 3.23)
+       constants: 17115 fills, 13908 skipped
+```
+
+The switch fires exactly as designed - **81 % of fills collapse** - and the two runs sat at
+different loads: 7,200-9,350 draws in the first, 5,500-5,680 in the second. That is not one
+variable changing, so the fps half is not quoted. Per draw it cannot be rescued either: fixed cost
+spread over half the draws makes per-draw numbers look worse at lower draw counts by construction.
+
+Verdict unchanged and now on two attempts: **mechanism verified, no gain claimed, switch off**. The
+fills were never the wall - the census (11,857 of 58,582 records) and the split (make is where the
+time is) both said so before the port.
+
+### The harness problem this exposes
+
+Our A/B protocol names a draw band and both runs failed it. What is missing is not a counter but a
+*scene lock*: start from the same save, sample a fixed window (say the first 30 s after the world is
+drawn), and **refuse the comparison** when the two draw bands differ by more than 10 %. That is now
+the first item on the harness work list, ahead of any new metric.
+
+## 2026-12-02 - shards: contention gone, time barely moved, so the driver call is the cost
+
+A/B on the same binary (ictory-shards.exe), one variable (VICTORY_PLACED_SHARDS). Read per
+lookup, not per frame, because the two runs sat at different loads (5,483 vs 11,366-12,051 draws).
+
+```
+shard0  (1 map):  27,507 lookups, 1,991 contended (7.2 %), 4.68 ms in texture_at  -> 170 ns/lookup
+                  29,124 want_level asks, 49 contended (0.17 %), 1.45 ms        ->  50 ns/lookup
+shard16 (16 maps): 38,607 lookups,   282 contended (0.7 %), 4.23 ms in texture_at -> 110 ns/lookup
+                  40,225 want_level asks, 108 contended (0.27 %), 2.16 ms       ->  54 ns/lookup
+```
+
+**Contention fell nine-fold (7.2 % -> 0.7 %) and 35 % of the per-lookup cost went with it** - and the
+16-shard run had *more* lookups (38.6k against 27.5k), so it did more work with less waiting. That is
+the lock being real, and it is now measured rather than argued.
+
+But look at the absolute numbers: 	exture_at went from 4.68 ms to 4.23 ms a frame while handling
+40 % more lookups. Against a 100 ms frame that is a rounding error. So:
+
+- the placed map was a genuine serialization point **and it was never the wall**;
+- want_level is in play (level N calls, 0 left at the first check - so held_only() is true and
+  the second lock is taken every time) and costs 50 ns; contention there is negligible;
+- together they are ~220 ns of the **1.32 us a make costs**. The other ~1.1 us is
+  CreateShaderResourceView and the twin heap.
+
+Pre-registered decision, now taken: contention is ~0 and make has not moved, so **the driver call is
+the cost**. The next build is a global (texture, serial, base, first_shown, desc) -> descriptor cache
+that skips the call on a repeat, with a bounded size and the reference question answered explicitly
+(a cached descriptor must keep its copy alive, and that pins memory - the exact trade we measured as
+costing the render-target pool).
+
+Shards stay off by default: verified, not credited (under 15 % is noise by our own contract). They are
+kept because the cache work above sits on top of them.
+
+## 2026-12-02 - #8 closed on a ten-minute session, and the switch named right
+
+Acceptance was never code: the skip shipped with the refresh sift. It was the ten minutes.
+
+Session: daily, 1440p internal, RT on, 16 frames captured 30 s apart with the new
+`tools/capture-window.ps1`.
+
+```
+the write watch, a frame: 1,335-1,398 kernel askings over ~6.2M 4 KiB parts walked (24.0 GB),
+  3,869-4,395 found written, 24.7 ms in all (18.5 us an asking)
+```
+
+Mean brightness 86-110 over the whole session, no tile went dark, askings and time flat. The maintainer
+looked at the frames and confirmed no surface showing an old mip. Closed.
+
+**Correction that matters more than the closure**: the switch that restores the old behaviour is
+`VICTORY_LIGHT_REFRESH=0`, not `VICTORY_REFRESH_SIFT`. The sift only selects the 1 MiB ask-join
+(`watch.rs:518`); the skip is unconditional while `watch::light()` is on (`watch.rs:1257`).
+A wrong off-switch is worse than no switch: it makes a change look revertible when it is not.
+
+**Also settled**: fusion *within* a flush already exists (`ask_ahead` sorts and groups the pieces,
+one `kernel_written` per run, 4 KiB parts kept), so that row of #8 was already done. Only
+cross-submission fusion is unbuilt, and it would skip writes landing between submissions - needs a
+write barrier and a proof.
+
+Tooling lesson, again from a silent failure: `capture-window.ps1` returned its `Write-Output`
+lines as part of its return value, so a failed `BitBlt` read as success and four of twenty captures
+vanished without a word. It now writes progress with `Write-Host`, returns one boolean, and verifies
+the file exists after saving.
