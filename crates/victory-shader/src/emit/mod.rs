@@ -792,6 +792,29 @@ pub fn emit(
             if !local_on || exact_only {
                 continue;
             }
+            // A program whose next form would be local waves APPROXIMATE
+            // (`exact` false: each host wave a wave of its own) gets the exact
+            // folded form first (`VICTORY_FOLD_APPROXIMATE=1`), as the stuck
+            // path tries it, with the folded program's own `without early-outs`
+            // and `without skips` forms where it needs every lane
+            // ([`folded_with`]).
+            if !exact && fold_approximate() && crate::fold::enabled() && fold_named(c) {
+                match folded_with(c, native, why, true) {
+                    Ok(shader) => {
+                        let hash = blake3::hash(c.bytes).to_hex()[..16].to_owned();
+                        eprintln!(
+                            "form {hash} {} = local-waves (APPROXIMATE) -> folded",
+                            program_name(c).unwrap_or_else(|| "-".to_owned())
+                        );
+                        return Ok(shader);
+                    }
+                    Err(e) => {
+                        if why {
+                            eprintln!("WAVE64-RETRY folded (approximate): {e}");
+                        }
+                    }
+                }
+            }
             for (name, f) in &forms {
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
@@ -931,10 +954,59 @@ fn fold_named(c: &Container) -> bool {
     only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)
 }
 
+/// `VICTORY_FOLD_APPROXIMATE=1`: a program whose next form would be local waves
+/// APPROXIMATE (each host wave a wave of its own) tries the exact folded form first
+/// ([`folded_with`]). Off by default, and part of the translation: the shader cache
+/// keys on it.
+fn fold_approximate() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FOLD_APPROXIMATE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fold_approximate_asked(std::env::var("VICTORY_FOLD_APPROXIMATE").ok().as_deref()))
+}
+
+/// The switch's value: only `1` asks for it.
+fn fold_approximate_asked(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`fold_approximate`], for its thread only.
+    static TEST_FOLD_APPROXIMATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The entry point a container's `PSV0` part ends with (`CS_ClusterLightsWorldSpace_...`),
+/// for the form log ([`fold_approximate`]).
+fn program_name(c: &Container) -> Option<String> {
+    let psv0 = c.part(FourCC::PSV0)?;
+    let end = psv0.data.iter().rposition(|&b| b != 0)? + 1;
+    let start = psv0.data[..end]
+        .iter()
+        .rposition(|&b| !(0x21..=0x7e).contains(&b))
+        .map_or(0, |i| i + 1);
+    let name: String = String::from_utf8_lossy(&psv0.data[start..end])
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
+        .take(80)
+        .collect();
+    (name.len() >= 3).then_some(name)
+}
+
 /// `native` (a console wave64 compute program) folded for a host of 32-lane waves
 /// ([`crate::fold`]): the wave32 program the rewrite makes, through every stage as any
 /// wave32 program goes (its own retries included).
 fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader, ShaderError> {
+    folded_with(c, native, why, false)
+}
+
+/// As [`folded`]. With `forms` (the approximate path's `VICTORY_FOLD_APPROXIMATE`), the
+/// folded program's own `without early-outs` and `without skips` forms are tried where the
+/// ordinary one needs every lane where not every lane runs: one host wave is still one
+/// console wave, so those are exact too.
+fn folded_with(c: &Container, native: &NativeProgram, why: bool, forms: bool) -> Result<HostShader, ShaderError> {
     let (f, info) = crate::fold::fold(native).map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
     if why {
         eprintln!(
@@ -955,77 +1027,139 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.fold.txt")), text);
     }
     let p = crate::spill::build(&f)?;
-    // The folded code's EXEC branches (`s_cbranch_execz` / `_execnz` on the console wave's
-    // EXEC), which the wave takes together where it must (`structure_wide`), as the console
-    // does: one host wave is one console wave.
-    let exec_branches: std::collections::HashSet<usize> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| {
-            matches!(b.exit, ir::Exit::Branch { .. })
-                && b.insts.last().is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    // ... and, in a program with LDS or barriers, every other branch on a lane mask too (SCC
-    // of a mask operation, VCC), which that structure names
-    let wide_exec = |what: &str| {
-        if why {
-            eprintln!("WAVE64-FOLD {what}: {} EXEC branches taken wave-wide", exec_branches.len());
-        }
-        match structure::structure_wide(&p, &exec_branches) {
-            Ok(st) => {
-                let more = wave_wide_branches(&p, &st);
-                if more.is_subset(&exec_branches) {
-                    Ok(st)
-                } else {
-                    let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
-                    if why {
-                        eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", all.len());
+    // The folded program through the stages, as the folded code's branches and the host's
+    // one wave per console wave require (the structure depends on the program).
+    let attempt = |p: &ir::Program| -> Result<HostShader, ShaderError> {
+        // The folded code's EXEC branches (`s_cbranch_execz` / `_execnz` on the console wave's
+        // EXEC), which the wave takes together where it must (`structure_wide`), as the console
+        // does: one host wave is one console wave.
+        let exec_branches: std::collections::HashSet<usize> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                matches!(b.exit, ir::Exit::Branch { .. })
+                    && b.insts.last().is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        // ... and, in a program with LDS or barriers, every other branch on a lane mask too (SCC
+        // of a mask operation, VCC), which that structure names
+        let wide_exec = |what: &str| {
+            if why {
+                eprintln!("WAVE64-FOLD {what}: {} EXEC branches taken wave-wide", exec_branches.len());
+            }
+            match structure::structure_wide(p, &exec_branches) {
+                Ok(st) => {
+                    let more = wave_wide_branches(p, &st);
+                    if more.is_subset(&exec_branches) {
+                        Ok(st)
+                    } else {
+                        let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
+                        if why {
+                            eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", all.len());
+                        }
+                        structure::structure_wide(p, &all)
                     }
-                    structure::structure_wide(&p, &all)
+                }
+                e => e,
+            }
+        };
+        // A lane that an EXEC branch takes elsewhere per lane (`v_cmpx`, then `s_cbranch_execz` to
+        // the end) is gone for the rest of the host's program; a console wave that sets EXEC to
+        // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, `CS_HairTileClassify`)
+        // runs it on and reads it (`v_readlane_b32 s4, v2, 0`): such a program takes its EXEC
+        // branches wave-wide. So does one whose lanes would decide them on conditions over both
+        // halves' compares too large to follow.
+        let st = if widens_exec(native) {
+            wide_exec("EXEC set to every lane again")
+        } else {
+            match structure::structure(p) {
+                Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec("lane conditions too large"),
+                // Branches on lane masks are the wave's on the console: all 64 lanes write LDS before
+                // any reads it, and every thread of the group reaches a group barrier. Taken per lane
+                // the host may run divergent paths of one wave at different times (LDS exchanged
+                // between them races) and keeps a barrier in a per-lane region as a fence only.
+                // A program that uses LDS or barriers takes every branch on a lane mask wave-wide,
+                // which one host wave per console wave makes exact. (Only the branches around
+                // barriers: in game the opening cutscene's lights went dark.)
+                Ok(st) => {
+                    let wide = wave_wide_branches(p, &st);
+                    if wide.is_empty() {
+                        Ok(st)
+                    } else {
+                        if why {
+                            eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", wide.len());
+                        }
+                        structure::structure_wide(p, &wide)
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+        let res = resource::track(p, &f.layout, f.stage, st.as_ref().ok())?;
+        let io = io::raise(p, &f)?;
+        let st = st?;
+        lower::with_folded(|| emit(c, &f, p, &st, &io, &res))
+    };
+    let e = match attempt(&p) {
+        Ok(shader) => return Ok(shader),
+        Err(e) => e,
+    };
+    if forms && matches!(&e, ShaderError::Unsupported { what, .. } if lower::needs_every_lane(what)) {
+        for (name, p) in [
+            ("without early-outs", ir::without_early_outs(&p)),
+            ("without skips", ir::without_skips(&p, false)),
+            ("without skips, scalars followed", ir::without_skips(&p, true)),
+        ] {
+            let Some(p) = p else {
+                if why {
+                    eprintln!("WAVE64-FOLD {name}: ir returned None");
+                }
+                continue;
+            };
+            match attempt(&p) {
+                Ok(shader) => {
+                    if why {
+                        eprintln!("WAVE64-FOLD {name}: folded");
+                    }
+                    return Ok(shader);
+                }
+                Err(e) => {
+                    if why {
+                        eprintln!("WAVE64-FOLD {name}: {e}");
+                    }
                 }
             }
-            e => e,
         }
-    };
-    // A lane that an EXEC branch takes elsewhere per lane (`v_cmpx`, then `s_cbranch_execz` to
-    // the end) is gone for the rest of the host's program; a console wave that sets EXEC to
-    // every lane again (`s_or_saveexec_b64 s[0:1], -1` before a wave OR, `CS_HairTileClassify`)
-    // runs it on and reads it (`v_readlane_b32 s4, v2, 0`): such a program takes its EXEC
-    // branches wave-wide. So does one whose lanes would decide them on conditions over both
-    // halves' compares too large to follow.
-    let st = if widens_exec(native) {
-        wide_exec("EXEC set to every lane again")
-    } else {
-        match structure::structure(&p) {
-            Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec("lane conditions too large"),
-            // Branches on lane masks are the wave's on the console: all 64 lanes write LDS before
-            // any reads it, and every thread of the group reaches a group barrier. Taken per lane
-            // the host may run divergent paths of one wave at different times (LDS exchanged
-            // between them races) and keeps a barrier in a per-lane region as a fence only.
-            // A program that uses LDS or barriers takes every branch on a lane mask wave-wide,
-            // which one host wave per console wave makes exact. (Only the branches around
-            // barriers: in game the opening cutscene's lights went dark.)
-            Ok(st) => {
-                let wide = wave_wide_branches(&p, &st);
-                if wide.is_empty() {
-                    Ok(st)
-                } else {
+        // A lane mask read as data inside a branch the console takes for the whole wave
+        // (`s_cbranch_execz`) needs that branch wave-wide: on the console the wave decides
+        // it together, and one host wave is one console wave. (`structure_wide`; only where
+        // the ordinary folded program needed every lane and did not have it.)
+        if let Ok(st0) = structure::structure(&p) {
+            let wide: std::collections::HashSet<usize> = (0..p.blocks.len())
+                .filter(|&b| st0.wave_any.get(b).copied().flatten().is_some())
+                .collect();
+            if !wide.is_empty()
+                && let Ok(st) = structure::structure_wide(&p, &wide)
+            {
+                if why {
+                    eprintln!("WAVE64-FOLD wave-wide branches: {}", wide.len());
+                }
+                let res = resource::track(&p, &f.layout, f.stage, Some(&st));
+                let io = io::raise(&p, &f);
+                if let (Ok(res), Ok(io)) = (res, io)
+                    && let Ok(shader) = lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
+                {
                     if why {
-                        eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", wide.len());
+                        eprintln!("WAVE64-FOLD wave-wide branches: folded");
                     }
-                    structure::structure_wide(&p, &wide)
+                    return Ok(shader);
                 }
             }
-            Err(e) => Err(e),
         }
-    };
-    let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &f)?;
-    let st = st?;
-    lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
+    }
+    Err(e)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -3067,6 +3201,36 @@ mod tests {
                 out[0][6]
             );
         }
+    }
+
+    #[test]
+    fn the_fold_approximate_switch_is_off_unless_asked() {
+        assert!(super::fold_approximate_asked(Some("1")));
+        for off in [None, Some("0"), Some("true"), Some("11")] {
+            assert!(!super::fold_approximate_asked(off), "{off:?}");
+        }
+        // (and the thread's choice overrides it, for a test)
+        let on = |v: Option<bool>| {
+            super::TEST_FOLD_APPROXIMATE.with(|c| c.set(v));
+            super::fold_approximate()
+        };
+        assert!(on(Some(true)));
+        assert!(!on(Some(false)));
+        super::TEST_FOLD_APPROXIMATE.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn a_container_is_named_by_the_entry_point_its_psv0_part_ends_with() {
+        let name = b"CS_ClusterLightsWorldSpace_07a2af12_Wrapped";
+        let mut psv0 = vec![0xAA; 8];
+        psv0.extend_from_slice(name);
+        psv0.extend_from_slice(&[0; 8]);
+        let bytes = crate::dxbc::build(&[(FourCC::PSV0, &psv0)]);
+        let c = Container::parse(&bytes).unwrap();
+        assert_eq!(super::program_name(&c).as_deref(), Some(std::str::from_utf8(name).unwrap()));
+        // (a container without one is `-` in the log)
+        let empty = crate::dxbc::build(&[(FourCC::DXIL, &[0; 4])]);
+        assert_eq!(super::program_name(&Container::parse(&empty).unwrap()), None);
     }
 }
 

@@ -88,6 +88,9 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_FOLDED",
             "VICTORY_WAVE_FOLDED_ONLY",
             "VICTORY_WAVE_FOLDED_SKIP",
+            // Whether a program that would take the approximate local-waves form tries
+            // the folded one first.
+            "VICTORY_FOLD_APPROXIMATE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
