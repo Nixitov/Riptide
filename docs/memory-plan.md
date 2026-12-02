@@ -34,6 +34,21 @@ over budget and the refusal hands back a black texture.
 **Accept:** a session that reaches the ceiling never shows a black texture; the log shows
 budget, usage and evictions; no regression in the frame split.
 
+**Filed from the RT programme (2026-12-02): the RT-on penalty is a W1 question.**
+A diagnostics timing run attributed the frame's compute: the title's structure builder is
+**2.1 ms/frame in 359 GPU commands**, the node tests **0.0 ms**, the title's other compute
+**7.6 ms** (baseline, runs with RT off too). So of the ~45 ms RT-on penalty, only ~2 ms is
+RT-specific compute; **~43 ms is not in compute at all** and is suspected memory - RT-on adds
+~849 MB of arenas and ~1.5 GB of buffer copies, which on a 12 GB card shows as residency churn,
+evictions and stalls rather than GPU work.
+
+**Measure:** same spot, RT-on (builder on) versus RT-off (builder off); read the memory lines, not
+the fps - room in use and free, evictions, copies MB and ms, pages that had no copy, and the GPU
+wait in the frame.
+
+**Accept:** a W1 budget/LRU build moves those lines by the order of the ~43 ms, or the question
+closes too, with the number. Source: `rt-m2-rayquery-probe.md`, "The final numbers, and the 45 ms".
+
 ### W2 — Acceleration-structure memory (high reward, unmeasured)
 
 Nobody has measured what our BVH/AS structures cost. NVIDIA's 12 GB case compressed dynamic

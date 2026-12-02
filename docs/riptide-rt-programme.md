@@ -59,13 +59,24 @@ is not vendored here.
 | Kemerd `Broadside-RT`, `VICTORY_RT_HW` | hardware finds the nearest hit, the title's code still tests the leaf | trace 11–20 ms/frame, worlds vetoed | branch, 2026-11-29 |
 
 **The important number is the first one: on a 5070, hardware traversal was about half the speed of the
-emulated path.** That is not a reason to stop — it is a reason to be precise about why. The most
-plausible cause is the one we already suspect: they refit or rebuilt acceleration structures per
-frame, so the build cost ate the traversal gain. That is exactly what our milestones are ordered to
-isolate:
+emulated path.** That is not a reason to stop — it is a reason to be precise about why. The hypothesis
+was the one we already suspected: they refit or rebuilt acceleration structures per frame, so the build
+cost ate the traversal gain. That is what our milestones were ordered to test — and the 2026-12-02
+measurement below retired it for the title's builder.
+
+The two milestones that were to test it:
 
 - **M1 measures build cost with no refit at all** (one static BLAS, built once at load),
 - **M2 compares one trace program against the emulated path on the same captured frame.**
+
+> **Measured, 2026-12-02: the build hypothesis does not explain the 45 ms.** The title's
+> structure builder is **2.1 ms a frame in 359 GPU commands**, the node tests **0.0 ms**, and
+> the title's other compute 7.6 ms (baseline - it runs with RT off too). Of a ~45 ms RT-on
+> penalty only ~2 ms is RT-specific compute; the rest is not in compute at all and is
+> suspected memory, filed under W1 in `memory-plan.md`. M2 has run its course: traversal is
+> proven and cheap, the measured session traces 81 lanes a frame, and no lift was written.
+> This does not measure the shipped 9-10 fps attempt's host DXR builds; those remain a
+> separate data point.
 
 If hardware traversal cannot beat the emulation even with a structure built once, the road is closed
 and we will know in weeks, not months. If it does beat it, the question becomes how much of the world
@@ -154,10 +165,12 @@ that says which is left decides whether this happens.
 3. **Hit semantics** — edge rules, the sign of the determinant and the barycentric denominators must
    match `bvh.rs:228-270`; DXR's candidate/hit kinds are not the same shape.
 4. **Memory on 12 GB** — the arena pool is already 0.9–3.0 GB; AS scratch, BLAS and a TLAS sit on top.
-5. **Build cost per frame — now the top risk, with evidence.** On a 5070, a shipped hardware path
-   measured 9–10 fps against 17–18 for the emulation (see *Prior attempts*). If that was refit cost,
-   M1's no-refit measurement will show it; if it was traversal itself, the road is closed. Either
-   answer arrives cheaply because M1 and M2 are ordered to separate the two.
+5. **~~Build cost per frame — now the top risk, with evidence.~~ Measured and closed,
+   2026-12-02: the title's builder is 2.1 ms a frame in 359 GPU commands (~2 % of a 100 ms
+   timing frame), so a rebuild/refit policy would chase 2 % and is not worth doing. The
+   ~45 ms RT-on penalty is not compute; it is filed as a memory question under W1 in
+   `memory-plan.md`.** What this does not cover is the shipped 9-10 fps attempt's own
+   host-side DXR build cost, which remains a separate data point.
 
 ## What this is not
 

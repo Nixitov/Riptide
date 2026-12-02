@@ -1332,3 +1332,29 @@ The filter has to go into the M0 extractor **and** the live readback path before
 every picture comparison after it is made against a set with ~20 % un-hittable members.
 
 A residue remains: 26 zero-hit indices at 988, down from 428. That is the next, much smaller question.
+## 2026-12-02 - M2 closed: traversal 0.0 ms, builder 2.1 ms, and 43 ms of the RT penalty is not compute
+
+The timing run, per command, with the builder and trace tagged:
+
+```
+rt cost (timing run): the structure builder 2.1 ms a frame in 359 commands,
+  the node-test programs 0.0 ms in 1, the title's other compute 7.6 ms in 1637
+```
+
+- **Traversal: 0.0 ms.** 81 lanes a frame, at 0.27-0.41 ns/ray, is 21-33 ns.
+- **Builder: 2.1 ms in 359 real GPU commands** - about 2 % of the frame. A rebuild policy aimed at
+  it would chase 2 %, so spillover #1 stops being a priority and the builder question closes.
+- **Other compute: 7.6 ms**, which runs with RT off too - the frame's baseline, not RT.
+
+So the RT-specific compute is ~2.1 ms, and **~43 ms of the 45 ms penalty is outside compute**. The
+evidence (RT adds arenas and copies; 12 GB card) says memory, so that question is filed under **W1**:
+RT-on versus RT-off at the same spot, read the memory lines - room in use/free, evictions, copies MB
+and ms, pages that had no copy, and the GPU wait - with ~43 ms as the acceptance scale.
+
+What M2 keeps: the node test translates and emulates; one structure traverses at 0.092 ns/ray on
+shadow-shaped rays; per-ray AS selection is 0.27-0.41 ns/ray, exact on two structures and 99.7 % over
+2,193; the readback cache holds 1,147 structures at 61.25 MiB, built once and reused with no rebuilds;
+two AS objects per structure cost 2.24 MiB.
+
+The thread reopens only if the rank line shows a real workload - millions of lanes in a sun-shadow
+scene - and that is now a five-minute check, not a project.
