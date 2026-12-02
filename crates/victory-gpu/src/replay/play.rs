@@ -198,6 +198,10 @@ pub struct Report {
     pub picture: Option<(f64, bool)>,
     /// Of each loop's picture: dB against the presented one, and its hash.
     pub pictures: Vec<(f64, String)>,
+    /// Per loop: pages the memory-by-address fault buffer held after the
+    /// run. These are accesses that found no copy (they read zero or were
+    /// dropped); the host maps them for the next frame.
+    pub faults: Vec<u32>,
     /// Things to know: from the capture and the replay.
     pub notes: Vec<String>,
 }
@@ -271,6 +275,12 @@ impl Report {
                 "  pictures of the loops: {} different: {}",
                 kinds.len(),
                 all.join(", ")
+            );
+        }
+        if let Some(&pages) = self.faults.last() {
+            let _ = writeln!(
+                t,
+                "  title memory by address: {pages} pages with no copy after the last run (each such access read zero or was dropped; the host maps them for the next frame)"
             );
         }
         for n in &self.notes {
@@ -549,6 +559,8 @@ pub struct Player {
     fresh: bool,
     /// States as the last run left them (`diverge`).
     at: States,
+    /// The memory-by-address fault buffer, if the capture has one.
+    faults_id: Option<u32>,
     notes: Vec<String>,
 }
 
@@ -590,6 +602,11 @@ impl Player {
             .iter()
             .map(|l| Cmd::all(&l.commands.0))
             .collect::<std::result::Result<_, _>>()?;
+        let faults_id = frame
+            .resources
+            .iter()
+            .find(|r| r.name == "title memory by address: faults")
+            .map(|r| r.id);
         let mut player = Player {
             folder,
             worker: Worker::new(&device, &queue)?,
@@ -619,6 +636,7 @@ impl Player {
             commands,
             fresh: true,
             at: States::default(),
+            faults_id,
             notes: frame
                 .notes
                 .iter()
@@ -1909,6 +1927,11 @@ impl Player {
         }
         let mut total = 0u64;
         let mut in_pc = 0u64;
+        // Of the restore set: the pages of title memory by address (every
+        // arena, and every copy the raw-view run binds). A failure to make
+        // one of these copies means a loop would run on another loop's
+        // memory, so it stops the replay rather than being noted.
+        let mut by_address = (0usize, 0u64);
         for id in ids {
             let o = &self.objects[&id];
             let r = &self.frame.resources[o.index];
@@ -1956,12 +1979,28 @@ impl Player {
                 (Ok(()), Some(m)) => {
                     total += size;
                     in_pc += if pc { size } else { 0 };
+                    if r.name.contains("by address") {
+                        by_address.0 += 1;
+                        by_address.1 += size;
+                    }
                     self.masters.push((id, m));
                 }
-                (e, _) => self.note(format!(
-                    "no copy of resource {id} to restore it from ({e:?})"
-                )),
+                (e, _) => {
+                    let name = r.name.clone();
+                    let width = r.desc.width;
+                    return Err(anyhow!(
+                        "no copy of resource {id} '{name}' ({width} bytes) to restore it from ({e:?}): \
+                         the run cannot be repeated unchanged"
+                    ));
+                }
             }
+        }
+        if by_address.0 > 0 {
+            self.notes.push(format!(
+                "restore copies for title memory by address: {} buffers, {} MB (an arena and its CPU side, every copy the raw-view run binds)",
+                by_address.0,
+                by_address.1 >> 20
+            ));
         }
         tracing::info!(
             resources = self.masters.len(),
@@ -2039,6 +2078,32 @@ impl Player {
                 .ok()?;
         }
         Some(own.Budget.saturating_sub(own.CurrentUsage))
+    }
+
+    /// Pages the memory-by-address fault buffer holds now, after a run: the
+    /// shader accesses that found no copy. `None` when the capture has no
+    /// such buffer or it is not one the CPU can read.
+    fn faults_now(&self) -> Option<u32> {
+        let id = self.faults_id?;
+        let o = self.objects.get(&id)?;
+        let r = &self.frame.resources[o.index];
+        if r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+            return None;
+        }
+        let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: a live buffer, and the run has finished, so the card is
+        // not using it.
+        unsafe { o.res.Map(0, None, Some(&mut data)).ok()? };
+        let mut pages = 0;
+        for i in 0..(r.desc.width / 4) as usize {
+            // SAFETY: the mapping is of at least that many bytes.
+            if unsafe { data.cast::<u32>().add(i).read_volatile() } != 0 {
+                pages += 1;
+            }
+        }
+        // SAFETY: the mapping was made just above.
+        unsafe { o.res.Unmap(0, None) };
+        Some(pages)
     }
 
     /// Puts back what a run changed.
@@ -2146,14 +2211,14 @@ impl Player {
         let mut out = Vec::new();
         // `VICTORY_REPLAY_SKIP=<list>,<list>`: these lists run their barriers alone, so what
         // they draw keeps the contents it had at the frame's start (or `VICTORY_REPLAY_WHITE`).
-        let skip: HashSet<u32> = std::env::var("VICTORY_REPLAY_SKIP").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
+        let skip_lists: HashSet<u32> = std::env::var("VICTORY_REPLAY_SKIP").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
         for s in &self.frame.submits {
             let mut lists = Vec::new();
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let mut cmds = self.commands[l as usize].clone();
                 let here = place;
                 place += 1;
-                if skip.contains(&here) || o.only.is_some_and(|(from, to)| here < from || here > to) {
+                if skip_lists.contains(&here) || o.only.is_some_and(|(from, to)| here < from || here > to) {
                     lists.push(edit::barriers_only(cmds));
                     continue;
                 }
@@ -3204,6 +3269,9 @@ impl Player {
         self.restore(o.restore)?;
         self.fresh = false;
         let stamps = self.send(built, o)?;
+        if let Some(pages) = self.faults_now() {
+            report.faults.push(pages);
+        }
         if let Some((db, _, hash, _)) = self.picture_now()? {
             report.pictures.push((db, hash));
         }
