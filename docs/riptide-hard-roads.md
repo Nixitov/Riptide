@@ -73,7 +73,13 @@ passes; non-uniform indexing; the 1M cap). **Without** road 2 this lands at the 
 **Why nobody does it.** It changes the shader ABI of every draw, and a translator's shaders are
 generated, so the change is in the emitter, not in a header.
 
-## 2. Re-enter ray tracing at cluster granularity (CLAS/PTLAS, OMM, SER)
+## 2. Re-enter ray tracing on the hardware
+
+> **Status, 2026-12-02.** CLAS and PTLAS are **preview only** (Agility 1.722, and they require Windows
+> Developer Mode), so they are not a first step for a layer people launch from Steam. OMM and SER are
+> retail. The programme is now the retail route first — our own BLAS from the title's inline triangles,
+> with the node test lowered to `RayQuery` — and the clustered path becomes a later phase. The plan,
+> its gate and its milestones are in [riptide-rt-programme.md](riptide-rt-programme.md).
 
 **The problem.** Every public attempt translates the console BVH into a DXR BLAS/TLAS and re-fits it
 per frame. RT roughly halves fps and needs hundreds of MB of arenas. Our own RT-on sessions cost
