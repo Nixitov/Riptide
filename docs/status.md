@@ -27,7 +27,7 @@ it is a claim, not a status.
 
 | item | where |
 |---|---|
-| M2b: one trace program on RayQuery inside the layer | #27; M2a done (93x), integration next |
+| M2b: BLAS source = arena readback, not title memory | #27; the cache refuted its own premise, probe running |
 | Native-port project (separate repo) | session `ses_dcb90d0ceffeRTo1efBehB2S9z`, `repos\riptide-native` |
 
 ## Blocked / parked, with the reason

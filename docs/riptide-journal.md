@@ -1202,3 +1202,34 @@ layer reuse it?**
 Caveat kept in the record: the emulated tree here is one we rebuilt (the dump's structure is not a
 single traversable tree), so a better title tree might need fewer node tests. The per-node-test cost,
 0.217 ns, is independent of tree shape.
+## 2026-12-02 - M2b refuted its own premise: the structures are not where we read them
+
+Five sources fed the cache; every one failed, and the analysis found why. This is the most useful
+result of the RT work so far because it removes a wrong assumption rather than adding a mechanism.
+
+**The evidence:**
+- 237 counter lines in a world session: parsed 0 on all of them; copy 0 on all of them; the packed
+  population rose 1,039 -> 1,805 and never flipped.
+- Memory::land re-reads the title header at every builder submission and deletes the key when it
+  changes (memory.rs:599-622, :464), so a rehydration flip would vanish from packed - it does not.
+- Sampled addresses: 35 of 36 packed addresses end  x100 (the structure-base signature in every
+  dump); constants/written/ead are spread over  x000- xf00 - node and buffer pointers,
+  classified correctly for what they are.
+- None of the dump's known addresses appears live - expected, the live run allocates its own.
+
+**The cause:** the builder's stores stay on the card. land() copies title memory *into* the arena
+before the dispatch; nothing copies a structure back (memory.rs:45-55). So title memory still holds
+the packed source, while the rehydrated structure exists only in the card's arena copy - which is
+exactly why the dump, taken from the arenas (memory.rs:1324-1336), contained 1,395 rehydrated
+structures with vertices inline. t.rs was reading the wrong address space.
+
+**Proof from the dump:** of 1,772 recorded packed addresses, **1,433 are  x8002 in the arena at the
+same page offset**, 339 have no version-6 header any more (reused), **0 are still packed**.
+
+**Consequence for the design:** the BLAS source must be a **readback of the arenas**, once, after the
+static pass settles - the same path that produced the 2.3M triangles in M0 - not a per-frame poll of
+title memory. That makes this M1-shaped: readback once, walk, build, drop the staging. The per-frame
+rebuild question only applies to whatever is genuinely dynamic.
+
+A confirmation probe (copy one packed structure's arena page to a shared buffer, expect dword 0
+80020006) is running before any readback code, so the next step is evidence too.
