@@ -617,6 +617,11 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                             }),
                         Err(e) => t.fail(format!("emit: {e}"), label),
                     }
+                    if emit::forms_on()
+                        && let Some(form) = emit::last_form()
+                    {
+                        eprintln!("{}", form.line());
+                    }
                 }
             }
             Err(e) => {

@@ -511,6 +511,70 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// The lowering form one translation chose, for `VICTORY_FORMS`
+/// ([`last_form`]): the container's 16-digit content hash, the program name
+/// its `PSV0` part ends with when there is one, and the form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub hash: String,
+    pub name: Option<String>,
+    pub form: String,
+}
+
+impl Form {
+    /// One line: `form <hash> <name> = <form>` (the name is `-` when the
+    /// container does not carry one).
+    pub fn line(&self) -> String {
+        format!(
+            "form {} {} = {}",
+            self.hash,
+            self.name.as_deref().unwrap_or("-"),
+            self.form
+        )
+    }
+}
+
+/// `VICTORY_FORMS`: with it set (any value), [`translate`] and the batch
+/// tools print one [`Form`] line per program: which lowering form it took.
+pub fn forms_on() -> bool {
+    std::env::var_os("VICTORY_FORMS").is_some()
+}
+
+/// The last translation on this thread's form, for [`forms_on`].
+pub fn last_form() -> Option<Form> {
+    FORM_LAST.with(|f| f.borrow().clone())
+}
+
+thread_local! {
+    static FORM_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FORM_CHOSEN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static FORM_LAST: std::cell::RefCell<Option<Form>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `form` if this is the outermost `emit` on the thread and forms are on.
+fn note_form(form: &str) {
+    if FORM_DEPTH.with(|d| d.get()) != 1 || !forms_on() {
+        return;
+    }
+    FORM_CHOSEN.with(|f| *f.borrow_mut() = Some(form.to_owned()));
+}
+
+/// One line per program for [`forms_on`]: the name its `PSV0` part ends with.
+fn program_name(c: &Container) -> Option<String> {
+    let psv0 = c.part(FourCC::PSV0)?;
+    let end = psv0.data.iter().rposition(|&b| b != 0)? + 1;
+    let start = psv0.data[..end]
+        .iter()
+        .rposition(|&b| !(0x21..=0x7e).contains(&b))
+        .map_or(0, |i| i + 1);
+    let name: String = String::from_utf8_lossy(&psv0.data[start..end])
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
+        .take(80)
+        .collect();
+    (name.len() >= 3).then_some(name)
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 ///
@@ -521,12 +585,25 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    let forms = forms_on();
+    if forms {
+        FORM_LAST.with(|f| *f.borrow_mut() = None);
+    }
+    let result = match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
+    };
+    if forms {
+        let hash = blake3::hash(container).to_hex()[..16].to_owned();
+        let line = last_form()
+            .filter(|f| f.hash == hash)
+            .map(|f| f.line())
+            .unwrap_or_else(|| format!("form {hash} - = dropped"));
+        eprintln!("{line}");
     }
+    result
 }
 
 mod water_light_writers;
@@ -573,7 +650,50 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 /// Emits a program whose earlier stages already ran.
+///
+/// With `VICTORY_FORMS` set, the form it takes is left for [`last_form`].
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let forms = forms_on();
+    let outer = if forms {
+        FORM_DEPTH.with(|d| {
+            let depth = d.get() + 1;
+            d.set(depth);
+            depth == 1
+        })
+    } else {
+        false
+    };
+    struct Depth;
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            FORM_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let _depth = forms.then_some(Depth);
+    if outer {
+        FORM_CHOSEN.with(|f| *f.borrow_mut() = None);
+    }
+    let result = emit_inner(c, native, p, st, io, res);
+    if outer {
+        let form = match &result {
+            Ok(_) => FORM_CHOSEN.with(|f| f.borrow_mut().take()).unwrap_or_else(|| "exact".to_owned()),
+            Err(_) => "dropped".to_owned(),
+        };
+        let hash = blake3::hash(c.bytes).to_hex()[..16].to_owned();
+        let name = program_name(c);
+        FORM_LAST.with(|f| *f.borrow_mut() = Some(Form { hash, name, form }));
+    }
+    result
+}
+
+fn emit_inner(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -620,6 +740,7 @@ pub fn emit(
                     if why {
                         eprintln!("WAVE64-RETRY folded: wave Some(32)");
                     }
+                    note_form("folded");
                     return Ok(shader);
                 }
                 Err(e) => {
@@ -694,6 +815,7 @@ pub fn emit(
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
+                    note_form(&format!("exact ({name})"));
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -764,6 +886,7 @@ pub fn emit(
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
+                        note_form("exact (without skips, scalars followed)");
                         return again.map(|(shader, _)| shader);
                     }
                 }
@@ -799,6 +922,7 @@ pub fn emit(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
+                        note_form(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" });
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -807,6 +931,7 @@ pub fn emit(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
+                    note_form(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" });
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -819,6 +944,7 @@ pub fn emit(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
+                            note_form("local waves (APPROXIMATE, any mask)");
                             return local.map(|(shader, _)| shader);
                         }
                     }
@@ -826,6 +952,7 @@ pub fn emit(
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
+                    note_form("local waves (APPROXIMATE, any mask)");
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -843,7 +970,13 @@ pub fn emit(
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                Err(_) => {
+                    let r = emit_program(c, native, p, st, io, res);
+                    if r.is_ok() {
+                        note_form("exact");
+                    }
+                    r
+                }
             }
         }
         other => other,
@@ -872,7 +1005,11 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).and_then(supported)
+    let result = emit_program(c, native, &p, &st, &io, &res).and_then(supported);
+    if result.is_ok() {
+        note_form("exact (thread edges)");
+    }
+    result
 }
 
 /// Whether a folded program's instruction relies on the console wave's lanes running
@@ -1065,6 +1202,12 @@ fn widen(
     let pairs = native.wave64
         && lower::host_max_wave() == 32
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
+    let done = |r: Result<(HostShader, Option<u32>), ShaderError>| {
+        if matches!(&r, Ok((_, wave)) if *wave != Some(64)) {
+            note_form(if pairs { "paired" } else { "wave-wide" });
+        }
+        r
+    };
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
@@ -1101,7 +1244,7 @@ fn widen(
                     .collect();
                 eprintln!("WAVE64-WIDE {} branches taken wave-wide: [{}]", wide.len(), desc.join(", "));
             }
-            return r;
+            return done(r);
         }
         let around = || lower::branches_around(&st, &needs);
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
@@ -1113,7 +1256,7 @@ fn widen(
             if why {
                 eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());
             }
-            return r;
+            return done(r);
         }
         if active_loop_only {
             // Only a single backward branch on the SCC just set by
@@ -1122,11 +1265,11 @@ fn widen(
             // half still has work, while individual vector writes retain
             // their EXEC predicates.
             let [latch] = more.as_slice() else {
-                return r;
+                return done(r);
             };
             let block = &p.blocks[*latch];
             let [.., update, branch] = block.insts.as_slice() else {
-                return r;
+                return done(r);
             };
             if !wide.is_empty()
                 || update.name() != "s_andn2_wrexec_b64"
@@ -1136,7 +1279,7 @@ fn widen(
                     ir::Exit::Branch { taken, not_taken } if taken <= *latch && not_taken > *latch
                 )
             {
-                return r;
+                return done(r);
             }
         }
         wide.extend(more);
@@ -3618,5 +3761,41 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+
+    #[test]
+    fn a_form_line_is_the_hash_the_name_and_the_form() {
+        let form = Form {
+            hash: "0a5ecfee6b79e13b".to_owned(),
+            name: Some("CS_GenerateShadowMasks_HairOnly".to_owned()),
+            form: "folded".to_owned(),
+        };
+        assert_eq!(
+            form.line(),
+            "form 0a5ecfee6b79e13b CS_GenerateShadowMasks_HairOnly = folded"
+        );
+        let unnamed = Form {
+            name: None,
+            ..form
+        };
+        assert_eq!(unnamed.line(), "form 0a5ecfee6b79e13b - = folded");
+    }
+
+    #[test]
+    fn a_container_is_named_by_the_entry_point_its_psv0_part_ends_with() {
+        let name = b"CS_ClusterLightsWorldSpace_07a2af12_Wrapped";
+        let mut psv0 = vec![0xAA; 8];
+        psv0.extend_from_slice(name);
+        psv0.extend_from_slice(&[0; 8]);
+        let bytes = crate::dxbc::build(&[(FourCC::PSV0, &psv0)]);
+        let c = Container::parse(&bytes).unwrap();
+        assert_eq!(program_name(&c).as_deref(), Some(std::str::from_utf8(name).unwrap()));
+        let empty = crate::dxbc::build(&[(FourCC::DXIL, &[0; 4])]);
+        assert_eq!(program_name(&Container::parse(&empty).unwrap()), None);
     }
 }
