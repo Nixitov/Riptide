@@ -9,8 +9,8 @@ Repo state: the checkout is `ws/rt-pool-test`; the key files read
 (`git diff daily/v082 -- <those files>` is empty). Nothing was committed or
 pushed.
 
-Tool added (example, not committed):
-`crates/victory-shader/examples/arena_scan.rs`.
+Tool: `crates/victory-shader/examples/arena_scan.rs` (command line and the
+other RT examples: `docs/rt-tooling.md`).
 
 ```text
 cargo run --release -p victory-shader --example arena_scan -- <dump-dir>
