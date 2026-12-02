@@ -27,7 +27,7 @@ it is a claim, not a status.
 
 | item | where |
 |---|---|
-| M2b: BLAS source = arena readback, not title memory | #27; the cache refuted its own premise, probe running |
+| M2c: arena readback (BLAS source) | #27; probe confirmed (	itle 0x81020006 / rena 0x80020006), design note written, readback next |
 | Native-port project (separate repo) | session `ses_dcb90d0ceffeRTo1efBehB2S9z`, `repos\riptide-native` |
 
 ## Blocked / parked, with the reason

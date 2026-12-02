@@ -1233,3 +1233,36 @@ rebuild question only applies to whatever is genuinely dynamic.
 
 A confirmation probe (copy one packed structure's arena page to a shared buffer, expect dword 0
 80020006) is running before any readback code, so the next step is evidence too.
+## 2026-12-02 - M2c: the readback design, with the probe behind it
+
+The probe copied one packed structure's arena page and read the same address in both spaces, live:
+
+```
+rt cache probe: one packed structure, title memory against the arena page on the card
+  address="0x75d5c0100"  title="0x81020006"  arena="0x80020006"
+```
+
+Title memory holds the packed source; the card's arena holds the rehydrated structure. It fired 106 s
+after launch, during world load (frame 2,697), and the same run's counters still read `parsed 0,
+built 0` - the probe changed nothing.
+
+Design note written before any readback code (`docs/rt-m2c-readback.md`):
+
+- **When**: there is no single placement event - `packed` rises 1,039 -> 1,805 -> 1,791 over 455 s
+  while the builder keeps dispatching. So drive a dirty queue from `land()` and read an arena when its
+  newest entry is 120 frames old; "settled" becomes a counter, not a guess.
+- **What**: `CopyBufferRegion` a dirty 64 MiB arena into a shared CPU buffer, walk it with the M0 code
+  (`header_kind`, TRI0/TRI1, zero-area filter), build with the existing `Builder`, drop the staging.
+- **Cost, from the dump**: the full directory is 2.20 GiB; only the pages holding the 1,772 recorded
+  structures are **208.3 MiB (9.5 %, a 10.6x saving)**, their own extents 157.6 MiB, against M1's 65 MiB
+  of BLAS. ~180 ms full and ~17 ms partial at 12 GB/s; the CPU walk is the larger term, so the counters
+  print it rather than estimating.
+- **Lifetime / invalidation**: arenas live for the process and `land()` early-returns on an unchanged
+  title header, so the rehydrated bytes persist; the write-watch catches title writes and re-landing;
+  a structure re-created at the same address is caught by a new title header; a later rehydration pass
+  keeps a retry list.
+- **Rebuild trigger**: treat the set as readback-once. If a five-minute standing session reports zero
+  header changes and zero new landings, **delete** the rebuild path rather than keeping it "just in case".
+
+One implementation note worth keeping: the first probe attempt logged nothing because it picked the
+oldest packed entry, and a packed entry can outlive its arena page. It now requires a held page.
