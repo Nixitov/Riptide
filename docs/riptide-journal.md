@@ -1170,3 +1170,35 @@ traversal *performance* (the rays are a correctness check), refit, and any integ
 Next is M2: one translated trace program on `RayQuery` against this BLAS, compared with the emulated
 path on the same captured frame **with GPU milliseconds on both sides**. M1 says the structure is
 cheap; M2 says whether the traversal is.
+## 2026-12-02 - M2a: hardware traversal is ~93x cheaper per ray than the emulated test
+
+Same 1,000,000 rays, same 12,949 triangles, RTX 5070, retail DXR.
+
+| side | median | per ray |
+|---|---:|---:|
+| hardware `RayQuery`, full closest-hit pass | 0.1236 ms | **0.124 ns** |
+| hardware control (same threads, same memory, no RayQuery) | 0.0110 ms | 0.011 ns |
+| hardware traversal marginal | 0.1127 ms | 0.113 ns |
+| emulated emitted DXIL (20,000-ray sample, 1,065,424 node tests) | 0.2308 ms | **11.54 ns** |
+
+The emulated side performs **53.3 node tests a ray** (44.4 box, 8.9 triangle) at 0.217 ns each. That is
+**93x the full hardware pass** and **102x** against the traversal-only marginal - and the emulated
+number is the *optimistic* one, because it counts node tests only: no stack, no loop, no closest-hit
+bookkeeping.
+
+Validation: **1,065,424 node tests matched the Rust reference dword for dword**; hardware and emulated
+closest hits agree on **99.9984 %** of the million rays (16 disagreements, all at `t ~ 1.0`, the
+documented shared-edge class).
+
+### What this settles, and what it does not
+It settles the question M2 asked: **the RT cores are not the problem.** The traversal is essentially
+free relative to what we pay now.
+
+It does **not** explain the shipped prior attempt's 9-10 fps against 17-18. Given M1 (a whole static
+world builds in 1.48 s once), the suspect is now per-frame rebuild/refit and integration overhead, not
+traversal - which makes the next design question precise: **when is a structure rebuilt, and can the
+layer reuse it?**
+
+Caveat kept in the record: the emulated tree here is one we rebuilt (the dump's structure is not a
+single traversable tree), so a better title tree might need fewer node tests. The per-node-test cost,
+0.217 ns, is independent of tree shape.

@@ -19,6 +19,7 @@ it is a claim, not a status.
 | depth twin barrier: no difference either way | journal 12-02; profile archived |
 | picture proof tool | #22 / PR #28 |
 | four of five shadow-mask trace programs translate | #30 merged; not yet ported into our build |
+| **M2a**: hardware vs emulated traversal | journal 12-02: 0.124 ns/ray hardware vs 11.54 ns/ray emulated (**93x**), 1.06M node tests exact |
 | **M1**: static BLAS on retail DXR | journal 12-02: 65.47 MiB compacted for 2.32M triangles, 0 mismatches on 3x1,000 rays, 1.48 s to build the world |
 | A/B harness with warm-up and draw-band refusal | `tools/measure.ps1`, `docs/measurements.md` |
 
@@ -26,7 +27,7 @@ it is a claim, not a status.
 
 | item | where |
 |---|---|
-| M2: one trace program on RayQuery, GPU ms both sides | #27, after M1 |
+| M2b: one trace program on RayQuery inside the layer | #27; M2a done (93x), integration next |
 | Native-port project (separate repo) | session `ses_dcb90d0ceffeRTo1efBehB2S9z`, `repos\riptide-native` |
 
 ## Blocked / parked, with the reason
