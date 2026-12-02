@@ -64,6 +64,9 @@ pub enum Input {
     GroupId(u8),
     /// Compute: thread id within the group, component (a VGPR).
     ThreadIdInGroup(u8),
+    /// Compute: the dispatch-wide thread id, component (a VGPR). Only used
+    /// when `VICTORY_DISPATCH_THREAD_ID` is set (the M2 timing workload).
+    DispatchThreadId(u8),
     /// Compute: the thread-group info SGPR (wave index and count).
     GroupInfo,
     /// Mesh: v5, the group id times the group size (read as uniform).
@@ -231,8 +234,19 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         // SGPRs after the user data.
         (StageIo::Cs(cs), HwStage::Cs) => {
             let (ids, info) = cs.system_sgprs();
+            // The M2 cost workload gives each thread one work item, so it
+            // needs the dispatch-wide id; translated title programs keep
+            // the group-local one.
+            let global = std::env::var_os("VICTORY_DISPATCH_THREAD_ID").is_some();
             let mut loaded: Vec<(Reg, Input)> = (0..cs.thread_id_vgprs())
-                .map(|c| (Reg::V(u16::from(c)), Input::ThreadIdInGroup(c)))
+                .map(|c| {
+                    let input = if global {
+                        Input::DispatchThreadId(c)
+                    } else {
+                        Input::ThreadIdInGroup(c)
+                    };
+                    (Reg::V(u16::from(c)), input)
+                })
                 .collect();
             for (c, s) in ids.into_iter().enumerate() {
                 if let Some(s) = s {

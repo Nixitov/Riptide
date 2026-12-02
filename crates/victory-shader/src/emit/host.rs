@@ -1122,6 +1122,30 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_inner(root, pso, d, 1, false).map(|x| x.0)
+    }
+
+    /// Runs the dispatch `reps` times in one command list, bracketing each
+    /// run with D3D12 timestamp queries. Returns the last run's UAV contents
+    /// and one duration in milliseconds per run.
+    pub fn dispatch_timed(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        reps: usize,
+    ) -> Result<(Vec<Vec<u32>>, Vec<f64>), String> {
+        self.dispatch_inner(root, pso, d, reps.max(1), true)
+    }
+
+    fn dispatch_inner(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        reps: usize,
+        timed: bool,
+    ) -> Result<(Vec<Vec<u32>>, Vec<f64>), String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1569,8 +1593,44 @@ impl Host {
                     }
                 }
             }
+            let query = if timed {
+                let desc = D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: (2 * reps) as u32,
+                    NodeMask: 0,
+                };
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(&desc, &mut heap).map_err(err)?;
+                let heap = heap.ok_or_else(|| "no query heap".to_string())?;
+                let resolve = make(
+                    D3D12_HEAP_TYPE_READBACK,
+                    &buffer((16 * reps) as u64, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                Some((heap, resolve))
+            } else {
+                None
+            };
             let [x, y, z] = d.groups;
-            list.Dispatch(x, y, z);
+            for rep in 0..reps {
+                if let Some((heap, _)) = &query {
+                    list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, (2 * rep) as u32);
+                }
+                list.Dispatch(x, y, z);
+                if let Some((heap, _)) = &query {
+                    list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, (2 * rep + 1) as u32);
+                }
+            }
+            if let Some((heap, resolve)) = &query {
+                list.ResolveQueryData(
+                    heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    0,
+                    (2 * reps) as u32,
+                    resolve,
+                    0,
+                );
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1600,6 +1660,18 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            let mut timings = Vec::new();
+            if let Some((_, resolve)) = &query {
+                let frequency = queue.GetTimestampFrequency().map_err(err)? as f64;
+                let mut p = std::ptr::null_mut();
+                resolve.Map(0, None, Some(&mut p)).map_err(err)?;
+                let ticks = std::slice::from_raw_parts(p.cast::<u64>(), 2 * reps);
+                for rep in 0..reps {
+                    let delta = ticks[2 * rep + 1].wrapping_sub(ticks[2 * rep]);
+                    timings.push(delta as f64 / frequency * 1000.0);
+                }
+                resolve.Unmap(0, None);
+            }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
@@ -1624,7 +1696,7 @@ impl Host {
                 out.push(words);
             }
             drop(keep);
-            Ok(out)
+            Ok((out, timings))
         }
     }
 }

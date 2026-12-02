@@ -670,6 +670,185 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     }
 }
 
+/// M2: the cost of the emitted node test on the real workload
+/// `crates/victory-gpu/examples/rt_cost.rs` records. That tool writes the
+/// console-format tree and every (ray, node) test its CPU traversal spent on
+/// a sample of the ray set; this test runs exactly those tests through the
+/// emitted DXIL, checks each result dword for dword against the reference,
+/// and times 10 dispatches with D3D12 timestamps.
+///
+/// No work file, or the `VICTORY_DISPATCH_THREAD_ID` switch off: the test
+/// says so and passes, so an ordinary `cargo test` does not need the dump.
+/// Each thread handles the work item its dispatch-wide id names, so the
+/// switch must be on when the timing is wanted:
+///
+/// ```text
+/// VICTORY_DISPATCH_THREAD_ID=1 cargo test --release -p victory-shader \
+///     --lib m2_emulated_node_test_cost_on_the_traversal_workload -- --nocapture
+/// ```
+#[test]
+fn m2_emulated_node_test_cost_on_the_traversal_workload() {
+    let path = std::env::var_os("RT_COST_WORK").map_or_else(
+        || std::env::temp_dir().join("rt_cost_work.bin"),
+        std::path::PathBuf::from,
+    );
+    let Ok(bytes) = std::fs::read(&path) else {
+        eprintln!("no work file at {} (run rt_cost first); skipped", path.display());
+        return;
+    };
+    if std::env::var_os("VICTORY_DISPATCH_THREAD_ID").is_none() {
+        eprintln!(
+            "VICTORY_DISPATCH_THREAD_ID is not set, so threads take the \
+             group-local id; the workload needs the dispatch-wide one; skipped"
+        );
+        return;
+    }
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    assert_eq!(&bytes[..4], b"RTCW", "work file magic");
+    assert_eq!(u32_at(4), 1, "work file version");
+    let slots = u32_at(8) as usize;
+    let work_count = u32_at(12) as usize;
+    let sampled = u32_at(16) as usize;
+    let mut at = 24;
+    let nodes: Vec<u32> = (0..slots * 16)
+        .map(|_| {
+            let w = u32_at(at);
+            at += 4;
+            w
+        })
+        .collect();
+    struct Item {
+        ray: Ray,
+        idx: u32,
+        kind: u32,
+    }
+    let mut items = Vec::with_capacity(work_count);
+    for _ in 0..work_count {
+        let f = |at: usize| f32::from_bits(u32_at(at));
+        let extent = f(at + 12);
+        let origin = [f(at), f(at + 4), f(at + 8)];
+        let direction = [f(at + 16), f(at + 20), f(at + 24)];
+        let inverse = [f(at + 32), f(at + 36), f(at + 40)];
+        let idx = u32_at(at + 48);
+        let kind = u32_at(at + 52);
+        at += 64;
+        items.push(Item {
+            ray: Ray {
+                extent,
+                origin,
+                direction,
+                inverse,
+            },
+            idx,
+            kind,
+        });
+    }
+    assert_eq!(at, bytes.len(), "work file size");
+
+    let (shader, res) =
+        build_compute_shader(&native(&program(true, Descriptor::Table))).expect("the program lowers");
+    assert_eq!(res.bvh.len(), 1);
+    let host = Host::new(false).expect("a hardware device");
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .expect("compute pipeline");
+
+    // Records first, then the node array; pointers count from the records.
+    const RECORD_DWORDS: usize = 16;
+    let padded = work_count.div_ceil(THREADS as usize) * THREADS as usize;
+    let base = (padded * RECORD_DWORDS * 4) as u64;
+    let mut data = vec![0u32; padded * RECORD_DWORDS + slots * 16];
+    for (t, item) in items.iter().enumerate() {
+        let r = &mut data[t * RECORD_DWORDS..][..RECORD_DWORDS];
+        let pointer = (base >> 3) + (((item.idx as u64) << 3) | u64::from(item.kind));
+        r[0] = pointer as u32;
+        r[1] = (pointer >> 32) as u32;
+        r[2] = item.ray.extent.to_bits();
+        for a in 0..3 {
+            r[3 + a] = item.ray.origin[a].to_bits();
+            r[6 + a] = item.ray.direction[a].to_bits();
+            r[9 + a] = item.ray.inverse[a].to_bits();
+        }
+        r[12] = 1;
+    }
+    let node_base = (base / 4) as usize;
+    data[node_base..node_base + slots * 16].copy_from_slice(&nodes);
+
+    let views = [
+        View::Buffer {
+            data: &data,
+            stride: Stride::Raw,
+        },
+        View::RawUav(4 * padded as u32),
+    ];
+    let dispatch = |groups: u32| Dispatch {
+        roots: vec![(0, Root::Constants(vec![0; 5]))],
+        views: &views,
+        samplers: &[],
+        groups: [groups, 1, 1],
+    };
+    let groups = (padded / THREADS as usize) as u32;
+
+    // Correctness first: every work item's four result dwords, bit for bit.
+    let out = host
+        .dispatch(&root, &pso, &dispatch(groups))
+        .expect("dispatch");
+    let mut bad = 0usize;
+    for (k, item) in items.iter().enumerate() {
+        let idx = item.idx as usize;
+        let mut words = [0u32; 28];
+        words[..16].copy_from_slice(&nodes[idx * 16..idx * 16 + 16]);
+        if idx + 1 < slots {
+            words[16..28].copy_from_slice(&nodes[(idx + 1) * 16..(idx + 1) * 16 + 12]);
+        }
+        let want = bvh::intersect(&words, item.kind, &item.ray, true);
+        if out[0][4 * k..4 * k + 4] != want {
+            if bad < 3 {
+                eprintln!(
+                    "bad k={k} idx={} kind={} got {:x?} want {:x?}",
+                    item.idx,
+                    item.kind,
+                    &out[0][4 * k..4 * k + 4],
+                    want
+                );
+            }
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0, "emitted node test vs reference on real workload");
+
+    // Warm up, then 10 timed dispatches.
+    let _ = host
+        .dispatch(&root, &pso, &dispatch(groups))
+        .expect("warm-up");
+    let (_, mut times) = host
+        .dispatch_timed(&root, &pso, &dispatch(groups), 10)
+        .expect("timed dispatch");
+    times.sort_by(f64::total_cmp);
+    let median = times[times.len() / 2];
+    let ns_test = median * 1e6 / work_count as f64;
+    let ns_ray = median * 1e6 / sampled as f64;
+    println!(
+        "emulated emitted DXIL: {work_count} node tests from {sampled} rays, \
+         {} per ray; 10 dispatches, median {:.4} ms, min {:.4}, max {:.4}; \
+         {:.3} ns/node-test, {:.3} ns/ray of node-test work",
+        work_count as f64 / sampled.max(1) as f64,
+        median,
+        times[0],
+        times[times.len() - 1],
+        ns_test,
+        ns_ray
+    );
+    println!(
+        "  per dispatch ms: {}",
+        times
+            .iter()
+            .map(|x| format!("{x:.4}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+}
+
 #[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two
