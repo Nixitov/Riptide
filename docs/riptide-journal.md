@@ -1266,3 +1266,32 @@ Design note written before any readback code (`docs/rt-m2c-readback.md`):
 
 One implementation note worth keeping: the first probe attempt logged nothing because it picked the
 oldest packed entry, and a packed entry can outlive its arena page. It now requires a held page.
+## 2026-12-02 - M2c works: 1,147 structures held and reused, 76 MiB, no rebuilds
+
+The sample counters settled the churn, and the cache converged:
+
+```
+1156 held, 1147 named; built 0, reused 1147, rebuilt 0 this frame; 76.02 MiB held
+since start built 1231, reused 1265320, rebuilt 334, dropped 75, stale 75
+readback 101.97 ms, 409.6 MB, 3336 landings / 1941 addresses, 1565 headers, 6 regrown,
+          1231 built, 76.02 MiB, 0 deferred
+failed: no page 67, wide 0, header 1319, builder 0, leak 0
+witness 0x704800100: 3 pages, 0 written this frame, 3 refused
+sample hit 1265320, miss 73, none 2, state-changed 0
+```
+
+- **1,147 structures reused a frame**, 76.02 MiB of compacted BLAS - between M1's 65 MiB (the dump's
+  set) and the live set, and in the right order of magnitude.
+- **ebuilt 0 and stale 75** standing still: the set is stable, which is what the design needed.
+- **The churn was ours**: the sample reads *title* memory, and the title decommits the packed source
+  after handing it to the builder, so the old bare-watch verdict called nearly everything stale.
+  With the 72-byte content proof, 1,265,320 of 1,265,395 lookups hit.
+- **The remaining ailed: header 1319 are eason=version** - the page holds  xffff... or zero at
+  read time. That is address reuse between landing and harvest (the title reclaimed it), not a parse
+  bug; the regrow path already handles the cases where the header is merely bigger.
+- **Cost**: look 3.76-4.08 ms a frame for 1,147 entries (the per-entry sample), eadback 101.97 ms
+  cumulative, ring 192 MiB. The look cost is the number to watch next; the readback is amortised.
+
+This is the first time the layer holds a live BLAS set built from the title's own structures. It is not
+yet *used* by anything - lowering one trace program is still M2 proper - but the infrastructure that
+was the risk is now measured and stable.
