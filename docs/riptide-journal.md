@@ -1295,3 +1295,40 @@ sample hit 1265320, miss 73, none 2, state-changed 0
 This is the first time the layer holds a live BLAS set built from the title's own structures. It is not
 yet *used* by anything - lowering one trace program is still M2 proper - but the infrastructure that
 was the risk is now measured and stable.
+## 2026-12-02 - M2: per-ray selection works, and a sentinel bug invalidates two published numbers
+
+**Mechanism, measured.** Two structures, each BLAS wrapped in a one-instance TLAS, the TLAS SRVs in a
+heap, indexed per ray with SM 6.6 \ResourceDescriptorHeap[i]\, handed to \TraceRayInline\:
+
+- exact: 65,536 of 65,536 hits, 0 oracle misses;
+- **0.271 ns/ray** on the filtered structure set, against **7.91 ns/ray** for the emulated shadow shape -
+  **~29x**, and only ~2x the one-BLAS dispatch (0.124 ns/ray);
+- two AS objects per structure: a one-instance TLAS is 2,048 B, so 2.24 MiB at 1,147 on top of the
+  BLAS set, ~0.9 s to build at load. The container question is closed.
+
+Two traps recorded: a BLAS SRV passed directly returns 0 hits (inline wants a top level, so wrap it),
+and the root signature needs \CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED\ or pipeline creation returns
+\E_INVALIDARG\.
+
+**The bug, and it is ours.** A sweep over 2/8/64/512/2,196 structures showed the *same* indices failing
+at every count, and index 2 failing through the ordinary path too. Cause: **the element array's unused
+vertex slots hold \FLT_MAX\**, our extractor accepted those leaves, and the resulting AABB poisoned the
+BLAS so nothing could hit it. A triangle outside the header's own bounds (5 % slack) is not geometry;
+with that filter:
+
+| structures kept | hit rate | zero-hit indices |
+|---:|---:|---:|
+| 8 | 100.0 % | none |
+| 512 | 97.2 % | 14 |
+| 988 | 97.3 % | 26 |
+
+**Corrections to what we published earlier:**
+- **2,327,588 triangles is inflated.** 2,196 "static structures" contain only **988** with any valid
+  in-bounds triangle; 1,208 had none. The real triangle count is lower and must be re-measured.
+- **65.47 MiB of BLAS is inflated** the same way, and the live 76.02 MiB set carries the same poisoned
+  entries until the filter is applied there too.
+
+The filter has to go into the M0 extractor **and** the live readback path before the shader lift, or
+every picture comparison after it is made against a set with ~20 % un-hittable members.
+
+A residue remains: 26 zero-hit indices at 988, down from 428. That is the next, much smaller question.
