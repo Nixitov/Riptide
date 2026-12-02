@@ -172,7 +172,13 @@ Get-ChildItem $logsDir -Filter 'riptide-*.log' -ErrorAction SilentlyContinue | F
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
 $p = $null
 while (-not $p -and (Get-Date) -lt $deadline) {
-    $p = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'victory*' -or $_.ProcessName -like 'game_scarlett*' } | Select-Object -First 1
+    # The game, not a test binary: cargo leaves `victory_shader-<hash>` processes around, and
+    # matching the first `victory*` focused one of those, pressed into nothing, and looked exactly
+    # like a title that ignores input. Newest real one wins, and one with a visible window.
+    $p = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        ($_.ProcessName -like 'victory*' -or $_.ProcessName -like 'game_scarlett*') -and
+        $_.ProcessName -notlike 'victory_shader*' -and $_.ProcessName -notlike 'victory-*test*'
+    } | Sort-Object StartTime -Descending | Select-Object -First 1
     if (-not $p) { Start-Sleep -Seconds 2 }
 }
 if (-not $p) { Write-Output "no victory/game process within $TimeoutSeconds s"; if ($lockStream) { $lockStream.Dispose(); Remove-Item $lockPath -Force -ErrorAction SilentlyContinue }; exit 2 }
